@@ -10,7 +10,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 - `doc/Tess开发手册-v0.6.7.md` — Tess language and `tessc` toolchain manual (v0.6.7 manual; installed toolchain is `tessc 0.6.16.0`).
 - `doc/Tess项目规范.md` — authoritative Tess project specification (layout, layering, naming, `tess.toml`, `build.ps1`, tests, examples, validation loop, language pitfalls, Git rules). Written for L2 plugin library repos and examples; this repo applies its general Tess conventions (the root manifest declares only `[package]`/`[build]`/`[plugins.*]`, no `[lib]`).
-- `libs/tess.http.0.1.1.tlb`, `libs/tess.json.0.1.1.tlb`, `libs/tess.thread.0.1.0.tlb`, `libs/tess.zip.0.1.1.tlb` — prebuilt dependency plugin libraries used by `tess.toml` (aliases `tess_http`, `tess_json`, `tess_thread`, `tess_zip`; target `x86_64-pc-windows-msvc`; abiVersion 1). `tess_http` is self-contained (statically embeds `tess_net`). Old `libs/tess.http.0.1.0.tlb` / `libs/tess.json.0.1.0.tlb` / `libs/tess.zip.0.1.0.tlb` are kept in `libs/` for reference.
+- `libs/tess.http.0.1.2.tlb`, `libs/tess.json.0.1.1.tlb`, `libs/tess.thread.0.1.0.tlb`, `libs/tess.zip.0.1.1.tlb` — prebuilt dependency plugin libraries used by `tess.toml` (aliases `tess_http`, `tess_json`, `tess_thread`, `tess_zip`; target `x86_64-pc-windows-msvc`; abiVersion 1). `tess_http` is self-contained (statically embeds `tess_net` 0.1.1). Old `libs/tess.http.0.1.0.tlb` / `libs/tess.http.0.1.1.tlb` / `libs/tess.json.0.1.0.tlb` / `libs/tess.zip.0.1.0.tlb` are kept in `libs/` for reference.
 - `.claude/skills/eazy-rag-*` — EAZY.RAG collaboration skills for project **Tailor Server** (project ID 20); do not modify unless a task asks.
 - `.mcp.json` — EAZY.RAG MCP config with auth token; gitignored, never commit.
 
@@ -42,7 +42,7 @@ A host `tess.toml` declares each `.tlb` dependency (path relative to the manifes
 plugin-mode = "static"
 
 [plugins.tess_http]
-tlb = "libs/tess.http.0.1.1.tlb"
+tlb = "libs/tess.http.0.1.2.tlb"
 ```
 
 Host source imports `import plugin::<alias>;` and calls exports as `tess_http::server_listen(...)`. **Every host-side plugin call returns `Result<T, Error>` regardless of the export's declared return type** — this includes `Unit`-returning exports (`server_close_stream`, `zip_buffer_close`) and value exports (`string_to_bytes`, `json_quote`, `zip_crc32`, `request_method`, ...). Use `?` or `match`.
@@ -59,8 +59,10 @@ Host-side capabilities used here (see sibling READMEs for full tables):
 
 > On tessc 0.6.16 the MIR backend reclaims fresh `String` temporaries (`+`, `format`, `trim`/`to_lower`, `byte_slice`, ...) and plugin 0.1.1 avoids per-char `+` building; the API shape (chunked upload, paged Base64 download) is still kept because `String` `+` remains O(n²) and large responses are costly. See `output/memory-leak-report-0.6.16.md` for re-test data.
 
+> `tess_http` 0.1.2 (statically merged `tess_net` 0.1.1) routes reads/writes through `tess_net` text-passthrough exports (`stream_read_text_timeout` / `stream_write_all_text`) instead of per-byte `[UInt8]` push chains, and export functions pass `&String`/`&[UInt8]` borrows straight through (no per-call copies). Public export API signatures/semantics are unchanged. Behavior notes: write paths (`server_respond` / client send) no longer enforce `timeout_ms` (parameter retained for compatibility), and read decoding is chunked at ≤ 8192 bytes so a multi-byte UTF-8 char split across a read boundary becomes U+FFFD (only affects large non-ASCII messages).
+
 - **Tess `String` concatenation (`+`) is O(n²)**; `tess_json::json_quote` / `_escape` and `tess_http::bytes_to_string` / `base64_encode` build strings per-char or per-chunk. Measured: 16 KB concat ≈ 47 ms, 16 KB text `bytes_to_string` ≈ 94 ms (quadratic beyond that); 263 KB Base64 decode ≈ 140 ms, 197 KB `fs::read_text`/`string_to_bytes` ≈ 16–62 ms, `tess_zip` list+read ≈ 125 ms, `build_response` + `string_to_bytes` ≈ 62 ms.
-- **`tess_http::server_read_request` returns a String decoded via `bytes_to_string`** (UTF-8; invalid bytes → U+FFFD, and O(n²)). Therefore: request bodies must stay small (hence **chunked upload**, each chunk body ≤ 16384 Base64 chars ≈ 12 KB raw); raw binary request bodies are not usable.
+- **`tess_http::server_read_request` returns a String decoded as UTF-8** (0.1.2: `tess_net` text passthrough in ≤ 8192-byte chunks — no per-byte array building, but still lossy: invalid bytes / cross-chunk chars → U+FFFD). Therefore: request bodies must stay small (hence **chunked upload**, each chunk body ≤ 16384 Base64 chars ≈ 12 KB raw); raw binary request bodies are not usable.
 - **Response binary is byte-exact on the wire**: `fs::read_text` preserves raw bytes in `String`, `build_response` concatenates, `server_respond` writes bytes verbatim. However `tess_http` client `client_read_response` UTF-8-decodes responses — so downloads offer `?encoding=base64` for Tess clients.
 - **Building large ASCII Strings** (download `?encoding=base64`): encode into `[UInt8]` linearly (`validate::base64_encode_array`), then convert via a temp file (`fs::write_bytes` → `fs::read_text` → `fs::remove`) in `api::bytes_to_text_via_file`. Single-threaded server makes the fixed temp filename safe. `?encoding=base64&offset=&limit=` pages raw bytes so Tess clients can keep each response small (≤ 12288 raw bytes ≈ 16384 Base64 chars); raw download rejects `offset`/`limit`.
 - **No `std::fs::list_dir`** (Windows single static enumeration context); package listing uses `data/packages/index.json` instead.

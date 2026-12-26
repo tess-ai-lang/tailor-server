@@ -18,7 +18,7 @@ Tess 语言工程，宿主平台 Windows x86-64（`tessc 0.6.16.0`，手册 v0.6
 ## 设计边界与已知限制
 
 - **仅 HTTP/1.1 明文**：`tess_http` 不支持 TLS；生产环境请置于反向代理（HTTPS）之后。服务为单线程同步模型，逐请求串行处理。
-- **请求体大小限制（重要）**：`tess_http` 的 `server_read_request` 把整条请求按 UTF-8 逐字符解码为字符串（`bytes_to_string` 为 O(n²) 实现），较大请求体耗时与内存急剧增长。因此**发布必须走分片上传**：每片请求体为 Base64 文本，最多 `16384` 个字符（解码后最多 `12288` 字节）；单个包（合并后）上限 16 MiB，分片数上限 4096。
+- **请求体大小限制（重要）**：`tess_http` 的 `server_read_request` 仍把整条请求按 UTF-8 解码为字符串（0.1.2 起经 `tess_net` 文本直通分块读取，消除逐字节数组扩容；解码有损，大请求体仍耗时与占内存）。因此**发布必须走分片上传**：每片请求体为 Base64 文本，最多 `16384` 个字符（解码后最多 `12288` 字节）；单个包（合并后）上限 16 MiB，分片数上限 4096。
 - **下载原始字节**：服务端响应可逐字节写出原始 `.tlb`（已实测通过）；但 `tess_http` 客户端读取响应时同样按 UTF-8 解码，且 `tess_json` 解析大 JSON 文档为二次复杂度，**Tess 客户端请使用 `?encoding=base64&limit=12288` 分页下载**（每页 Base64 ≤ 16384 字符）。原始下载响应在服务端经 `build_response` 拼接，属于 O(n) 开销，适用于 curl/Python 等通用客户端；`encoding=base64` 不分页的整包响应适合小包或非 Tess 客户端。
 - **Base64 下载响应的构造**：受 Tess 字符串拼接 O(n²) 限制，服务端先线性编码为字节数组，再经 `data_dir/tmp/encode.tmp` 临时文件转为字符串（用完即删）。单线程模型下临时文件不冲突；请勿并发运行多个同 `data_dir` 的服务实例。
 - **临时数据**：上传会话存放在 `data_dir/tmp/uploads/`；正常完成或被 `DELETE` 中止时会清理。若客户端中途放弃，需要手动清理 `data_dir/tmp/` 下残留会话。
@@ -39,7 +39,7 @@ LICENSE
 doc/
   Tess开发手册-v0.6.7.md       语言与工具链手册
   Tess项目规范.md               Tess 项目规范
-libs/                         依赖插件 .tlb（tess.http 0.1.1 / tess.json 0.1.1 / tess.thread 0.1.0 / tess.zip 0.1.1）
+libs/                         依赖插件 .tlb（tess.http 0.1.2 / tess.json 0.1.1 / tess.thread 0.1.0 / tess.zip 0.1.1）
 src/
   main.tess                   入口：CLI 选项（--host / --port / --data-dir / --token）、--help / --version 与配置装配（无子命令，直接启动服务）
   validate.tess               纯逻辑：包名/SemVer 校验与比较、Base64 编解码、百分号解码、上传 ID/分片校验、十六进制格式化
@@ -246,6 +246,6 @@ tessc fmt --check src tests
 
 ## 平台与依赖说明
 
-- 依赖 `libs/` 下 4 个预构建 `.tlb`：`tess.http.0.1.1.tlb`（别名 `tess_http`）、`tess.json.0.1.1.tlb`（`tess_json`）、`tess.thread.0.1.0.tlb`（`tess_thread`）、`tess.zip.0.1.1.tlb`（`tess_zip`），均为 `x86_64-pc-windows-msvc` / `abiVersion 1`；`tess_http` 自包含（静态合并 `tess_net`）。`libs/` 中保留旧版 `tess.http.0.1.0.tlb` / `tess.json.0.1.0.tlb` / `tess.zip.0.1.0.tlb` 仅作参考，清单不再引用。
+- 依赖 `libs/` 下 4 个预构建 `.tlb`：`tess.http.0.1.2.tlb`（别名 `tess_http`）、`tess.json.0.1.1.tlb`（`tess_json`）、`tess.thread.0.1.0.tlb`（`tess_thread`）、`tess.zip.0.1.1.tlb`（`tess_zip`），均为 `x86_64-pc-windows-msvc` / `abiVersion 1`；`tess_http` 自包含（静态合并 `tess_net` 0.1.1，0.1.2 起读写走 `tess_net` 文本直通、写路径不再校验 `timeout_ms`，公开导出 API 不变）。`libs/` 中保留旧版 `tess.http.0.1.0.tlb` / `tess.http.0.1.1.tlb` / `tess.json.0.1.0.tlb` / `tess.zip.0.1.0.tlb` 仅作参考，清单不再引用。
 - 宿主清单 `tess.toml` 的 `[plugins.<alias>]` 使用 `tlb = "libs/..."`（相对清单目录，不含 `..`）；源码以 `import plugin::<alias>;` 引入，宿主侧每次插件调用均返回 `Result<T, Error>`。
 - 仅 Windows 宿主可运行当前产物；POSIX 支持需从兄弟仓库（`../http`、`../json`、`../thread`、`../zip`）以 `-Platform posix` 重新构建对应 `.tlb` 后替换 `libs/`。
