@@ -1,0 +1,192 @@
+// Tailor Server 上传校验层：借助 tess_zip / tess_json 校验 `.tlb` 归档并提取 tlb.json 元数据。
+
+import std::fs;
+import plugin::tess_json;
+import plugin::tess_zip;
+import plugin::tess_http;
+import "store.tess" as store;
+
+pub struct TlbInfo {
+    pub alias: String,
+    pub target: String,
+    pub entry: String,
+    pub abi_version: Int,
+    pub files_count: Int,
+}
+
+fn get_string_field(doc: String, pointer: String) -> String {
+    match (tess_json::json_pointer_get_string(&doc, &pointer)) {
+        case ok(v) => {
+            return v;
+        }
+        case err(_) => {
+            return "";
+        }
+    }
+}
+
+fn root_type_of(doc: String) -> String {
+    match (tess_json::json_type(&doc)) {
+        case ok(v) => {
+            return v;
+        }
+        case err(_) => {
+            return "";
+        }
+    }
+}
+
+fn entry_exists(archive: String, entry: String) -> Result<Bool, Error> {
+    match (tess_zip::zip_entry_exists(&archive, &entry)) {
+        case ok(v) => {
+            return ok(v);
+        }
+        case err(e) => {
+            return err(Error::new(format("cannot inspect archive: {}", e.message)));
+        }
+    }
+}
+
+fn read_tlb_json(archive: String) -> Result<String, Error> {
+    let entry_name = "tlb.json".to_string();
+    var handle = 0;
+    match (tess_zip::zip_read_entry(&archive, &entry_name)) {
+        case ok(v) => {
+            handle = v;
+        }
+        case err(e) => {
+            return err(Error::new(format("cannot read tlb.json: {}", e.message)));
+        }
+    }
+    var bytes: [UInt8] = [];
+    var ok_read = true;
+    var detail = "";
+    match (tess_zip::zip_buffer_bytes(handle)) {
+        case ok(b) => {
+            bytes = b;
+        }
+        case err(e) => {
+            ok_read = false;
+            detail = e.message;
+        }
+    }
+    match (tess_zip::zip_buffer_close(handle)) {
+        case ok(_) => {}
+        case err(_) => {}
+    }
+    if (!ok_read) {
+        return err(Error::new(format("cannot read tlb.json buffer: {}", detail)));
+    }
+    match (tess_http::bytes_to_string(&bytes)) {
+        case ok(text) => {
+            return ok(text);
+        }
+        case err(e) => {
+            return err(Error::new(format("cannot decode tlb.json: {}", e.message)));
+        }
+    }
+}
+
+fn inspect_file(path: String) -> Result<TlbInfo, Error> {
+    match (tess_zip::zip_list_entries(&path)) {
+        case ok(_) => {}
+        case err(e) => {
+            return err(Error::new(format("not a valid zip archive: {}", e.message)));
+        }
+    }
+    let tlb_json_name = "tlb.json".to_string();
+    let has_json = entry_exists(path, tlb_json_name)?;
+    if (!has_json) {
+        return err(Error::new("missing tlb.json entry"));
+    }
+    let plugin_mb_name = "plugin.mb".to_string();
+    let has_mb = entry_exists(path, plugin_mb_name)?;
+    if (!has_mb) {
+        return err(Error::new("missing plugin.mb entry"));
+    }
+    let json_text = read_tlb_json(path)?;
+    match (tess_json::json_validate(&json_text)) {
+        case ok(v) => {
+            if (!v) {
+                return err(Error::new("tlb.json is not valid JSON"));
+            }
+        }
+        case err(e) => {
+            return err(Error::new(format("tlb.json is not valid JSON: {}", e.message)));
+        }
+    }
+    let root_type = root_type_of(json_text);
+    if (root_type != "object") {
+        return err(Error::new("tlb.json root must be an object"));
+    }
+    let p_schema = "/schema".to_string();
+    let schema = get_string_field(json_text, p_schema);
+    let expected_schema = "tess-tlb/1".to_string();
+    if (schema != expected_schema) {
+        return err(Error::new("unsupported or missing tlb.json 'schema'"));
+    }
+    let p_alias = "/alias".to_string();
+    let alias = get_string_field(json_text, p_alias);
+    if (alias.len() == 0) {
+        return err(Error::new("tlb.json missing 'alias'"));
+    }
+    let p_target = "/target".to_string();
+    let target = get_string_field(json_text, p_target);
+    if (target.len() == 0) {
+        return err(Error::new("tlb.json missing 'target'"));
+    }
+    let p_entry = "/entry".to_string();
+    let entry = get_string_field(json_text, p_entry);
+    if (entry.len() == 0) {
+        return err(Error::new("tlb.json missing 'entry'"));
+    }
+    let p_abi = "/abiVersion".to_string();
+    var abi_version = 0;
+    match (tess_json::json_pointer_get_int(&json_text, &p_abi)) {
+        case ok(v) => {
+            abi_version = v;
+        }
+        case err(_) => {
+            return err(Error::new("tlb.json missing integer 'abiVersion'"));
+        }
+    }
+    let p_files = "/files".to_string();
+    var files_count = 0;
+    match (tess_json::json_pointer_array_len(&json_text, &p_files)) {
+        case ok(v) => {
+            files_count = v;
+        }
+        case err(_) => {
+            return err(Error::new("tlb.json missing array 'files'"));
+        }
+    }
+    if (files_count == 0) {
+        return err(Error::new("tlb.json 'files' must not be empty"));
+    }
+    return ok(TlbInfo {
+        alias: alias,
+        target: target,
+        entry: entry,
+        abi_version: abi_version,
+        files_count: files_count,
+    });
+}
+
+/// 校验 `.tlb` 字节内容：必须是合法 ZIP，含 `tlb.json` 与 `plugin.mb`，
+/// 且 `tlb.json` 满足 `tess-tlb/1` 元数据结构。
+pub fn inspect_tlb(data_dir: String, bytes: [UInt8]) -> Result<TlbInfo, Error> {
+    if (bytes.len() == 0) {
+        return err(Error::new("empty archive"));
+    }
+    store::ensure_data_dirs(data_dir)?;
+    let tmp_path = data_dir + "/tmp/upload-check.tlb";
+    if (fs::exists(tmp_path)) {
+        fs::remove(tmp_path);
+    }
+    fs::write_bytes(tmp_path, bytes);
+    let result = inspect_file(tmp_path);
+    if (fs::exists(tmp_path)) {
+        fs::remove(tmp_path);
+    }
+    return result;
+}

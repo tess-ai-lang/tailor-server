@@ -1,0 +1,329 @@
+// Tailor Server 纯逻辑层单元测试（tessc test tests/tailor_logic_test.tess）。
+// 直接导入 src/validate.tess 与 src/routes.tess，不依赖插件清单与平台后端。
+
+import "../src/validate.tess" as validate;
+import "../src/routes.tess" as routes;
+
+fn expect_decode(text: String) -> [UInt8] {
+    match (validate::base64_decode_strict(text)) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("unexpected base64 error: {}", e.message));
+            var empty: [UInt8] = [];
+            return empty;
+        }
+    }
+}
+
+fn expect_decode_err(text: String) -> String {
+    match (validate::base64_decode_strict(text)) {
+        case ok(_) => {
+            panic(format("expected base64 error for '{}'", text));
+            return "";
+        }
+        case err(e) => {
+            return e.message;
+        }
+    }
+}
+
+fn expect_percent(text: String) -> String {
+    match (validate::percent_decode(text)) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("unexpected percent error: {}", e.message));
+            return "";
+        }
+    }
+}
+
+fn route_name(method: String, path: String) -> String {
+    match (routes::match_route(method, path)) {
+        case Health => {
+            return "health";
+        }
+        case ListPackages => {
+            return "list";
+        }
+        case PackageDetail(name) => {
+            return "detail:" + name;
+        }
+        case VersionMeta(name, version) => {
+            return "meta:" + name + "@" + version;
+        }
+        case Download(name, version) => {
+            return "download:" + name + "@" + version;
+        }
+        case DeleteVersion(name, version) => {
+            return "delete:" + name + "@" + version;
+        }
+        case CreateUpload(name, version) => {
+            return "create-upload:" + name + "@" + version;
+        }
+        case UploadStatus(upload_id) => {
+            return "upload-status:" + upload_id;
+        }
+        case UploadChunk(upload_id, index) => {
+            return "upload-chunk:" + upload_id + "#" + index;
+        }
+        case CompleteUpload(upload_id) => {
+            return "complete-upload:" + upload_id;
+        }
+        case AbortUpload(upload_id) => {
+            return "abort-upload:" + upload_id;
+        }
+        case NotFound => {
+            return "notfound";
+        }
+        case MethodNotAllowed(allow) => {
+            return "405:" + allow;
+        }
+        case InvalidPath => {
+            return "invalidpath";
+        }
+    }
+}
+
+test "package name validation" {
+    assert(validate::is_valid_package_name("tess.http"), "dot name");
+    assert(validate::is_valid_package_name("tess_http"), "underscore name");
+    assert(validate::is_valid_package_name("a"), "single char");
+    assert(validate::is_valid_package_name("z0-1_2.3"), "mixed allowed chars");
+    assert(!validate::is_valid_package_name(""), "empty");
+    assert(!validate::is_valid_package_name("Tess"), "uppercase");
+    assert(!validate::is_valid_package_name("-abc"), "leading dash");
+    assert(!validate::is_valid_package_name(".abc"), "leading dot");
+    assert(!validate::is_valid_package_name("a b"), "space");
+    assert(!validate::is_valid_package_name("a/b"), "slash");
+    assert(!validate::is_valid_package_name("pkg@1"), "at sign");
+    let sixty_four = "a" + "012345678901234567890123456789012345678901234567890123456789012";
+    assert(sixty_four.len() == 64, "fixture length");
+    assert(validate::is_valid_package_name(sixty_four), "64 chars allowed");
+    let sixty_five = sixty_four + "b";
+    assert(!validate::is_valid_package_name(sixty_five), "65 chars rejected");
+}
+
+test "semver validation" {
+    assert(validate::is_valid_version("1.2.3"), "basic");
+    assert(validate::is_valid_version("0.0.0"), "zeros");
+    assert(validate::is_valid_version("10.20.30"), "two digit");
+    assert(validate::is_valid_version("1.2.3-alpha.1"), "prerelease");
+    assert(validate::is_valid_version("1.2.3+build.5"), "build");
+    assert(validate::is_valid_version("1.2.3-rc.1+build.5"), "pre + build");
+    assert(validate::is_valid_version("1.2.3-0a"), "alnum prerelease");
+    assert(!validate::is_valid_version(""), "empty");
+    assert(!validate::is_valid_version("1.2"), "missing patch");
+    assert(!validate::is_valid_version("1.2.3.4"), "extra segment");
+    assert(!validate::is_valid_version("01.2.3"), "leading zero");
+    assert(!validate::is_valid_version("1.2.x"), "non numeric");
+    assert(!validate::is_valid_version("1.2.3-"), "empty prerelease");
+    assert(!validate::is_valid_version("1.2.3-01"), "numeric prerelease leading zero");
+    assert(!validate::is_valid_version("1.2.3-abc..def"), "empty identifier");
+    assert(!validate::is_valid_version("1.2.3+"), "empty build");
+    assert(!validate::is_valid_version("1.2.3+foo..bar"), "empty build identifier");
+    assert(!validate::is_valid_version("v1.2.3"), "v prefix");
+}
+
+test "semver compare" {
+    assert(validate::compare_versions("1.0.0", "1.0.1") < 0, "patch");
+    assert(validate::compare_versions("1.0.0", "1.1.0") < 0, "minor");
+    assert(validate::compare_versions("1.2.0", "1.10.0") < 0, "numeric minor");
+    assert(validate::compare_versions("2.0.0", "1.9.9") > 0, "major");
+    assert(validate::compare_versions("1.0.0", "1.0.0") == 0, "equal");
+    assert(validate::compare_versions("1.0.0-alpha", "1.0.0") < 0, "prerelease lower");
+    assert(validate::compare_versions("1.0.0-alpha", "1.0.0-alpha.1") < 0, "identifier count");
+    assert(validate::compare_versions("1.0.0-alpha.1", "1.0.0-alpha.beta") < 0, "numeric < alpha");
+    assert(validate::compare_versions("1.0.0-alpha.beta", "1.0.0-beta") < 0, "alpha < beta");
+    assert(validate::compare_versions("1.0.0-beta.2", "1.0.0-beta.11") < 0, "numeric ids");
+    assert(validate::compare_versions("1.0.0-rc.1", "1.0.0") < 0, "rc < release");
+    assert(validate::compare_versions("1.0.0+a", "1.0.0+b") == 0, "build ignored");
+    assert(validate::compare_versions("1.0.0-alpha+a", "1.0.0-alpha+b") == 0, "build ignored with pre");
+}
+
+test "latest and sorted versions" {
+    var versions: [String] = ["1.0.0", "1.2.0", "1.10.0", "1.2.0-rc.1", "1.10.0-rc.1"];
+    let latest = validate::latest_of(versions);
+    assert(latest == "1.10.0", "release beats its own prerelease");
+    let sorted = validate::sort_versions_desc(versions);
+    assert(sorted.len() == 5, "sorted len");
+    assert(sorted[0] == "1.10.0", "first");
+    assert(sorted[1] == "1.10.0-rc.1", "second");
+    assert(sorted[2] == "1.2.0", "third");
+    assert(sorted[3] == "1.2.0-rc.1", "fourth");
+    assert(sorted[4] == "1.0.0", "fifth");
+    var higher_pre: [String] = ["1.10.0", "2.0.0-beta.1"];
+    assert(validate::latest_of(higher_pre) == "2.0.0-beta.1", "higher core prerelease wins");
+    var empty: [String] = [];
+    assert(validate::latest_of(empty) == "", "empty latest");
+}
+
+test "text helpers" {
+    assert(validate::compare_text("abc", "abd") < 0, "lexicographic");
+    assert(validate::compare_text("abc", "abc") == 0, "equal");
+    assert(validate::compare_text("abcd", "abc") > 0, "length");
+    assert(validate::contains_ignore_case("Tess.Http", "tess"), "ignore case");
+    assert(validate::contains_ignore_case("hello", "LO"), "ignore case needle");
+    assert(validate::contains_ignore_case("hello", ""), "empty needle");
+    assert(!validate::contains_ignore_case("hello", "xyz"), "no match");
+}
+
+test "base64 encode" {
+    var hello: [UInt8] = [104, 101, 108, 108, 111];
+    assert(validate::base64_encode_bytes(&hello) == "aGVsbG8=", "hello");
+    var two: [UInt8] = [255, 255];
+    assert(validate::base64_encode_bytes(&two) == "//8=", "two bytes");
+    var one: [UInt8] = [0];
+    assert(validate::base64_encode_bytes(&one) == "AA==", "one byte");
+    var three: [UInt8] = [1, 2, 3];
+    assert(validate::base64_encode_bytes(&three) == "AQID", "three bytes");
+    var empty: [UInt8] = [];
+    assert(validate::base64_encode_bytes(&empty) == "", "empty");
+}
+
+test "base64 decode" {
+    let hello = expect_decode("aGVsbG8=");
+    assert(hello.len() == 5, "hello len");
+    assert(hello[0] == 104u8, "h");
+    assert(hello[4] == 111u8, "o");
+    let spaced = expect_decode("aGVs\nbG8=");
+    assert(spaced.len() == 5, "whitespace skipped");
+    let one = expect_decode("AA==");
+    assert(one.len() == 1 && one[0] == 0u8, "one byte");
+    let empty = expect_decode("");
+    assert(empty.len() == 0, "empty");
+    assert(expect_decode_err("abc").len() > 0, "bad length");
+    assert(expect_decode_err("!!!!").len() > 0, "illegal char");
+    assert(expect_decode_err("a===").len() > 0, "too much padding");
+    assert(expect_decode_err("YQ==YQ==").len() > 0, "data after padding");
+    assert(expect_decode_err("YR==").len() > 0, "non-canonical padding bits");
+    assert(expect_decode_err("YW=j").len() > 0, "data after single pad");
+}
+
+test "base64 roundtrip all bytes" {
+    var bytes: [UInt8] = [];
+    var i = 0;
+    while (i < 256) {
+        bytes.push(i as UInt8);
+        i += 1;
+    }
+    let encoded = validate::base64_encode_bytes(&bytes);
+    assert(encoded.len() == 344, "encoded length");
+    let decoded = expect_decode(encoded);
+    assert(decoded.len() == 256, "decoded length");
+    var j = 0;
+    while (j < 256) {
+        assert(decoded[j] == j as UInt8, "byte roundtrip");
+        j += 1;
+    }
+}
+
+test "percent decode" {
+    assert(expect_percent("tess.http") == "tess.http", "plain");
+    assert(expect_percent("%74ess%2Ehttp") == "tess.http", "escapes");
+    assert(expect_percent("a+b") == "a+b", "plus kept");
+    assert(expect_percent("a%20b") == "a b", "space");
+    assert(expect_percent("%2F") == "/", "slash");
+    match (validate::percent_decode("%ZZ")) {
+        case ok(_) => {
+            panic("expected percent error");
+        }
+        case err(_) => {}
+    }
+    match (validate::percent_decode("%4")) {
+        case ok(_) => {
+            panic("expected truncated error");
+        }
+        case err(_) => {}
+    }
+    match (validate::percent_decode("%E4")) {
+        case ok(_) => {
+            panic("expected non-ascii error");
+        }
+        case err(_) => {}
+    }
+}
+
+test "crc32 hex format" {
+    assert(validate::crc32_hex(0) == "00000000", "zero");
+    assert(validate::crc32_hex(15) == "0000000f", "small");
+    assert(validate::crc32_hex(0xCBF43926) == "cbf43926", "known crc");
+    assert(validate::crc32_hex(0xFFFFFFFF) == "ffffffff", "max");
+}
+
+test "routes" {
+    assert(route_name("GET", "/health") == "health", "health");
+    assert(route_name("GET", "/api/v1/packages") == "list", "list");
+    assert(route_name("GET", "/api/v1/packages/") == "list", "list trailing slash");
+    assert(route_name("GET", "/api/v1/packages/tess.http") == "detail:tess.http", "detail");
+    assert(route_name("GET", "/api/v1/packages/tess.http/versions/0.1.0") == "meta:tess.http@0.1.0", "meta");
+    assert(route_name("GET", "/api/v1/packages/tess.http/versions/latest") == "meta:tess.http@latest", "meta latest");
+    assert(route_name("GET", "/api/v1/packages/tess.http/versions/0.1.0/download") == "download:tess.http@0.1.0", "download");
+    assert(route_name("DELETE", "/api/v1/packages/tess.http/versions/0.1.0") == "delete:tess.http@0.1.0", "delete");
+    assert(route_name("POST", "/api/v1/packages/tess.http/versions/0.1.0/uploads") == "create-upload:tess.http@0.1.0", "create upload");
+    assert(route_name("GET", "/api/v1/uploads/u123-1") == "upload-status:u123-1", "upload status");
+    assert(route_name("DELETE", "/api/v1/uploads/u123-1") == "abort-upload:u123-1", "abort upload");
+    assert(route_name("PUT", "/api/v1/uploads/u123-1/chunks/0") == "upload-chunk:u123-1#0", "upload chunk");
+    assert(route_name("PUT", "/api/v1/uploads/u123-1/complete") == "complete-upload:u123-1", "complete upload");
+    assert(route_name("GET", "/api/v1/packages/%74ess.http") == "detail:tess.http", "percent decoded name");
+    assert(route_name("GET", "/api/v1/packages/tess.http/versions/0.1.0/") == "meta:tess.http@0.1.0", "meta trailing slash");
+    assert(route_name("POST", "/api/v1/packages") == "405:GET", "list 405");
+    assert(route_name("DELETE", "/api/v1/packages/tess.http") == "405:GET", "detail 405");
+    assert(route_name("PUT", "/api/v1/packages/tess.http/versions/0.1.0") == "405:GET, DELETE", "meta 405");
+    assert(route_name("GET", "/api/v1/packages/tess.http/versions/0.1.0/uploads") == "405:POST", "uploads 405");
+    assert(route_name("POST", "/api/v1/uploads/u1") == "405:GET, DELETE", "upload status 405");
+    assert(route_name("GET", "/api/v1/uploads/u1/chunks/0") == "405:PUT", "chunk 405");
+    assert(route_name("GET", "/api/v1/uploads/u1/complete") == "405:PUT", "complete 405");
+    assert(route_name("PUT", "/api/v1/packages/tess.http/versions/0.1.0/download") == "405:GET", "download 405");
+    assert(route_name("GET", "/unknown") == "notfound", "unknown");
+    assert(route_name("GET", "/") == "notfound", "root");
+    assert(route_name("GET", "/api/v1/packages/tess.http/extra/segments") == "notfound", "extra segments");
+    assert(route_name("GET", "/api/v1/packages/a//versions/1.0.0") == "invalidpath", "empty segment");
+    assert(route_name("GET", "/api/v1/packages/%ZZ") == "invalidpath", "bad escape");
+}
+
+test "upload id and chunk index validation" {
+    assert(validate::is_valid_upload_id("u123-1"), "typical id");
+    assert(validate::is_valid_upload_id("a"), "single char");
+    assert(!validate::is_valid_upload_id(""), "empty id");
+    assert(!validate::is_valid_upload_id("../etc"), "path traversal");
+    assert(!validate::is_valid_upload_id("Uppercase"), "uppercase");
+    assert(!validate::is_valid_upload_id("has_underscore"), "underscore");
+    assert(!validate::is_valid_upload_id("-leading"), "leading dash");
+    assert(validate::is_valid_chunk_index("0"), "zero");
+    assert(validate::is_valid_chunk_index("4095"), "large index");
+    assert(!validate::is_valid_chunk_index("01"), "leading zero");
+    assert(!validate::is_valid_chunk_index("-1"), "negative");
+    assert(!validate::is_valid_chunk_index("1a"), "non digit");
+    assert(!validate::is_valid_chunk_index(""), "empty index");
+}
+
+test "base64 encode array agrees with string encoder" {
+    var bytes: [UInt8] = [];
+    var i = 0;
+    while (i < 256) {
+        bytes.push(i as UInt8);
+        i += 1;
+    }
+    let arr = validate::base64_encode_array(&bytes);
+    assert(arr.len() == 344, "array encoded length");
+    let decoded = expect_decode(expect_bytes_from(arr));
+    assert(decoded.len() == 256 && decoded[255] == 255u8, "array encode decodes back");
+    var hello: [UInt8] = [104, 101, 108, 108, 111];
+    let arr_hello = validate::base64_encode_array(&hello);
+    assert(arr_hello.len() == 8, "hello encoded length");
+    assert(arr_hello[0] == 97u8 && arr_hello[7] == 61u8, "hello encoded bytes");
+}
+
+fn expect_bytes_from(data: [UInt8]) -> String {
+    var out = "";
+    var i = 0;
+    while (i < data.len()) {
+        out = out + format("{}", data[i] as Char);
+        i += 1;
+    }
+    return out;
+}

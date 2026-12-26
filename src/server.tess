@@ -1,0 +1,131 @@
+// Tailor Server 服务端传输层：基于 tess_http 的监听与同步请求循环。
+
+import plugin::tess_http;
+import "api.tess" as api;
+
+const ACCEPT_TIMEOUT_MS: Int = 1000;
+const IO_TIMEOUT_MS: Int = 30000;
+
+/// 将 API 层响应写出到客户端流（构建 HTTP/1.1 响应头 + 正文并发送）。
+pub fn write_response(stream: Int, response: api::HttpResponse, timeout_ms: Int,) -> Result<Unit, Error> {
+    let ct_name = "Content-Type".to_string();
+    let ct_value = response.content_type;
+    var headers = "";
+    match (tess_http::header_set(&headers, &ct_name, &ct_value)) {
+        case ok(v) => {
+            headers = v;
+        }
+        case err(e) => {
+            return err(e);
+        }
+    }
+    var i = 0;
+    while (i < response.headers.len()) {
+        let pair = response.headers[i];
+        let header_name = pair.name;
+        let header_value = pair.value;
+        match (tess_http::header_set(&headers, &header_name, &header_value)) {
+            case ok(v) => {
+                headers = v;
+            }
+            case err(e) => {
+                return err(e);
+            }
+        }
+        i += 1;
+    }
+    let body = response.body;
+    let status = response.status;
+    return tess_http::server_respond(stream, status, &headers, &body, timeout_ms);
+}
+
+fn handle_connection(stream: Int, cfg: api::ServerConfig) -> Unit {
+    var response = api::error_response(500, "internal_error".to_string(), "request handling failed".to_string(),);
+    let read_result = tess_http::server_read_request(stream, IO_TIMEOUT_MS);
+    match (read_result) {
+        case ok(request) => {
+            response = api::handle_request(request, cfg);
+            let method = request_method_text(request, true);
+            let path = request_method_text(request, false);
+            print(format("{} {} -> {}\n", method, path, response.status));
+        }
+        case err(e) => {
+            response = api::error_response(400, "invalid_request".to_string(), e.message);
+        }
+    }
+    match (write_response(stream, response, IO_TIMEOUT_MS)) {
+        case ok(_) => {}
+        case err(e) => {
+            eprintln(format("write error: {}\n", e.message));
+        }
+    }
+    match (tess_http::server_close_stream(stream)) {
+        case ok(_) => {}
+        case err(_) => {}
+    }
+    return;
+}
+
+fn request_method_text(request: String, want_method: Bool) -> String {
+    if (want_method) {
+        match (tess_http::request_method(&request)) {
+            case ok(v) => {
+                return v;
+            }
+            case err(_) => {
+                return "-";
+            }
+        }
+    }
+    match (tess_http::request_path(&request)) {
+        case ok(v) => {
+            return v;
+        }
+        case err(_) => {
+            return "-";
+        }
+    }
+}
+
+/// 启动同步 HTTP 服务循环（阻塞直到监听失败）。
+pub fn serve(cfg: api::ServerConfig) -> Result<Unit, Error> {
+    let host = cfg.host;
+    let port = cfg.port;
+    let listener = tess_http::server_listen(&host, port)?;
+    let addr = tess_http::server_local_addr(listener)?;
+    print(format("tailor-server listening on http://{}\n", addr));
+    print(format("data dir: {}\n", cfg.data_dir));
+    if (cfg.token.len() > 0) {
+        print("write authentication: bearer token enabled\n");
+    } else {
+        print("write authentication: disabled (set TAILOR_TOKEN or --token to enable)\n");
+    }
+    while (true) {
+        let accept_result = tess_http::server_accept(listener, ACCEPT_TIMEOUT_MS);
+        match (accept_result) {
+            case ok(stream) => {
+                handle_connection(stream, cfg);
+            }
+            case err(e) => {
+                let message = e.message;
+                var is_timeout = false;
+                match (tess_http::is_timeout(&message)) {
+                    case ok(v) => {
+                        is_timeout = v;
+                    }
+                    case err(_) => {
+                        is_timeout = false;
+                    }
+                }
+                if (!is_timeout) {
+                    eprintln(format("accept error: {}\n", message));
+                }
+            }
+        }
+    }
+    match (tess_http::server_close_listener(listener)) {
+        case ok(_) => {}
+        case err(_) => {}
+    }
+    return ok(());
+}

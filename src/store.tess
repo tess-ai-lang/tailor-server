@@ -1,0 +1,476 @@
+// Tailor Server 存储层：基于 std::fs 的包与版本落盘、索引维护、元数据 JSON 读写。
+//
+// 布局（data_dir 默认 `data`）：
+//   data/packages/index.json                          {"packages":["name",...]}
+//   data/packages/<name>/package.json                 {"name","description","versions":[VersionRecord...]}
+//   data/packages/<name>/versions/<version>/<name>.<version>.tlb
+//   data/tmp/                                         上传校验临时文件（用完即删）
+
+import std::fs;
+import plugin::tess_json;
+
+pub struct VersionRecord {
+    pub name: String,
+    pub version: String,
+    pub filename: String,
+    pub alias: String,
+    pub target: String,
+    pub entry: String,
+    pub abi_version: Int,
+    pub size: Int,
+    pub crc32: String,
+    pub files_count: Int,
+}
+
+pub struct PackageRecord {
+    pub name: String,
+    pub description: String,
+    pub versions: [VersionRecord],
+}
+
+// ---- 路径 ----
+
+pub fn packages_root(data_dir: String) -> String {
+    return data_dir + "/packages";
+}
+
+pub fn index_path(data_dir: String) -> String {
+    return packages_root(data_dir) + "/index.json";
+}
+
+pub fn package_dir(data_dir: String, name: String) -> String {
+    return packages_root(data_dir) + "/" + name;
+}
+
+pub fn package_file(data_dir: String, name: String) -> String {
+    return package_dir(data_dir, name) + "/package.json";
+}
+
+pub fn version_dir(data_dir: String, name: String, version: String) -> String {
+    return package_dir(data_dir, name) + "/versions/" + version;
+}
+
+pub fn version_filename(name: String, version: String) -> String {
+    return name + "." + version + ".tlb";
+}
+
+pub fn version_file_path(data_dir: String, rec: VersionRecord) -> String {
+    return version_dir(data_dir, rec.name, rec.version) + "/" + rec.filename;
+}
+
+// ---- 目录 ----
+
+fn dir_exists(path: String) -> Bool {
+    if (!fs::exists(path)) {
+        return false;
+    }
+    return fs::is_dir(path);
+}
+
+/// 逐级创建目录（已存在视为成功）。
+pub fn ensure_dir(path: String) -> Result<Unit, Error> {
+    if (path.len() == 0) {
+        return ok(());
+    }
+    if (dir_exists(path)) {
+        return ok(());
+    }
+    let parts = path.split("/");
+    var current = "";
+    var i = 0;
+    while (i < parts.len()) {
+        let part = parts[i];
+        if (part.len() > 0) {
+            if (current.len() == 0) {
+                if (path.starts_with("/")) {
+                    current = "/" + part;
+                } else {
+                    current = part;
+                }
+            } else {
+                current = current + "/" + part;
+            }
+            if (part.ends_with(":")) {
+                // Windows 盘符前缀，跳过创建
+            } else if (dir_exists(current)) {
+                // 已存在
+            } else {
+                match (fs::mkdir(current)) {
+                    case ok(_) => {}
+                    case err(_) => {
+                        if (!dir_exists(current)) {
+                            return err(Error::new(format("cannot create directory {}", current)));
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return ok(());
+}
+
+pub fn ensure_data_dirs(data_dir: String) -> Result<Unit, Error> {
+    ensure_dir(data_dir)?;
+    ensure_dir(packages_root(data_dir))?;
+    ensure_dir(data_dir + "/tmp")?;
+    return ok(());
+}
+
+// ---- JSON 辅助 ----
+
+fn quote(text: String) -> String {
+    match (tess_json::json_quote(&text)) {
+        case ok(v) => {
+            return v;
+        }
+        case err(_) => {
+            return "\"\"";
+        }
+    }
+}
+
+fn json_string(doc: String, pointer: String) -> String {
+    match (tess_json::json_pointer_get_string(&doc, &pointer)) {
+        case ok(v) => {
+            return v;
+        }
+        case err(_) => {
+            return "";
+        }
+    }
+}
+
+fn json_int(doc: String, pointer: String) -> Int {
+    match (tess_json::json_pointer_get_int(&doc, &pointer)) {
+        case ok(v) => {
+            return v;
+        }
+        case err(_) => {
+            return 0;
+        }
+    }
+}
+
+// ---- 序列化 ----
+
+pub fn version_to_json(rec: VersionRecord) -> String {
+    return format("{{\"name\":{},\"version\":{},\"filename\":{},\"alias\":{},\"target\":{},\"entry\":{},\"abi_version\":{},\"size\":{},\"crc32\":{},\"files_count\":{}}}", quote(rec.name), quote(rec.version), quote(rec.filename), quote(rec.alias), quote(rec.target), quote(rec.entry), rec.abi_version, rec.size, quote(rec.crc32), rec.files_count,);
+}
+
+pub fn package_to_json(pkg: PackageRecord) -> String {
+    var versions_text = "";
+    var i = 0;
+    while (i < pkg.versions.len()) {
+        if (i > 0) {
+            versions_text = versions_text + ",";
+        }
+        versions_text = versions_text + version_to_json(pkg.versions[i]);
+        i += 1;
+    }
+    return format("{{\"name\":{},\"description\":{},\"versions\":[{}]}}", quote(pkg.name), quote(pkg.description), versions_text,);
+}
+
+fn parse_version_json(doc: String, base: String) -> VersionRecord {
+    let p_name = base + "/name";
+    let p_version = base + "/version";
+    let p_filename = base + "/filename";
+    let p_alias = base + "/alias";
+    let p_target = base + "/target";
+    let p_entry = base + "/entry";
+    let p_abi = base + "/abi_version";
+    let p_size = base + "/size";
+    let p_crc = base + "/crc32";
+    let p_files = base + "/files_count";
+    return VersionRecord {
+        name: json_string(doc, p_name),
+        version: json_string(doc, p_version),
+        filename: json_string(doc, p_filename),
+        alias: json_string(doc, p_alias),
+        target: json_string(doc, p_target),
+        entry: json_string(doc, p_entry),
+        abi_version: json_int(doc, p_abi),
+        size: json_int(doc, p_size),
+        crc32: json_string(doc, p_crc),
+        files_count: json_int(doc, p_files),
+    };
+}
+
+pub fn parse_package_json(doc: String) -> Result<PackageRecord, Error> {
+    var valid = false;
+    match (tess_json::json_validate(&doc)) {
+        case ok(v) => {
+            valid = v;
+        }
+        case err(_) => {
+            valid = false;
+        }
+    }
+    if (!valid) {
+        return err(Error::new("internal error: corrupted package metadata"));
+    }
+    let p_name = "/name".to_string();
+    let p_desc = "/description".to_string();
+    let p_versions = "/versions".to_string();
+    var count = 0;
+    match (tess_json::json_pointer_array_len(&doc, &p_versions)) {
+        case ok(v) => {
+            count = v;
+        }
+        case err(e) => {
+            return err(Error::new(format("internal error: {}", e.message)));
+        }
+    }
+    var versions: [VersionRecord] = [];
+    var i = 0;
+    while (i < count) {
+        let base = format("/versions/{}", i);
+        versions.push(parse_version_json(doc, base));
+        i += 1;
+    }
+    return ok(PackageRecord {
+        name: json_string(doc, p_name),
+        description: json_string(doc, p_desc),
+        versions: versions,
+    });
+}
+
+// ---- 包索引 ----
+
+fn load_index(data_dir: String) -> Result<[String], Error> {
+    let ip = index_path(data_dir);
+    var empty: [String] = [];
+    if (!fs::exists(ip)) {
+        return ok(empty);
+    }
+    let doc = fs::read_text(ip)?;
+    let p_packages = "/packages".to_string();
+    var count = 0;
+    match (tess_json::json_pointer_array_len(&doc, &p_packages)) {
+        case ok(v) => {
+            count = v;
+        }
+        case err(e) => {
+            return err(Error::new(format("internal error: {}", e.message)));
+        }
+    }
+    var names: [String] = [];
+    var i = 0;
+    while (i < count) {
+        let ptr = format("/packages/{}", i);
+        let value = json_string(doc, ptr);
+        if (value.len() > 0) {
+            names.push(value);
+        }
+        i += 1;
+    }
+    return ok(names);
+}
+
+fn save_index(data_dir: String, names: [String]) -> Result<Unit, Error> {
+    ensure_dir(packages_root(data_dir))?;
+    var items = "";
+    var i = 0;
+    while (i < names.len()) {
+        if (i > 0) {
+            items = items + ",";
+        }
+        items = items + quote(names[i]);
+        i += 1;
+    }
+    fs::write_text(index_path(data_dir), format("{{\"packages\":[{}]}}", items));
+    return ok(());
+}
+
+fn index_add(data_dir: String, name: String) -> Result<Unit, Error> {
+    let names = load_index(data_dir)?;
+    if (names.contains(name)) {
+        return ok(());
+    }
+    var out = names;
+    out.push(name);
+    out.sort();
+    return save_index(data_dir, out);
+}
+
+fn index_remove(data_dir: String, name: String) -> Result<Unit, Error> {
+    let names = load_index(data_dir)?;
+    var out: [String] = [];
+    var i = 0;
+    while (i < names.len()) {
+        if (names[i] != name) {
+            out.push(names[i]);
+        }
+        i += 1;
+    }
+    return save_index(data_dir, out);
+}
+
+pub fn package_names(data_dir: String) -> Result<[String], Error> {
+    return load_index(data_dir);
+}
+
+pub fn count_packages(data_dir: String) -> Int {
+    match (load_index(data_dir)) {
+        case ok(names) => {
+            return names.len();
+        }
+        case err(_) => {
+            return 0;
+        }
+    }
+}
+
+// ---- 包与版本读写 ----
+
+fn save_package(data_dir: String, pkg: PackageRecord) -> Result<Unit, Error> {
+    ensure_dir(package_dir(data_dir, pkg.name))?;
+    let text = package_to_json(pkg);
+    let target = package_file(data_dir, pkg.name);
+    fs::write_text(target, text);
+    return ok(());
+}
+
+pub fn package_exists(data_dir: String, name: String) -> Bool {
+    return fs::exists(package_file(data_dir, name));
+}
+
+pub fn load_package(data_dir: String, name: String) -> Result<PackageRecord, Error> {
+    let file_path = package_file(data_dir, name);
+    if (!fs::exists(file_path)) {
+        return err(Error::new(format("not found: package '{}'", name)));
+    }
+    let text = fs::read_text(file_path)?;
+    return parse_package_json(text);
+}
+
+fn matching_versions(pkg: PackageRecord, version: String) -> [VersionRecord] {
+    var out: [VersionRecord] = [];
+    var i = 0;
+    while (i < pkg.versions.len()) {
+        if (pkg.versions[i].version == version) {
+            out.push(pkg.versions[i]);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+pub fn version_exists(data_dir: String, name: String, version: String) -> Bool {
+    match (load_package(data_dir, name)) {
+        case ok(pkg) => {
+            return matching_versions(pkg, version).len() > 0;
+        }
+        case err(_) => {
+            return false;
+        }
+    }
+}
+
+pub fn find_version(data_dir: String, name: String, version: String) -> Result<VersionRecord, Error> {
+    let pkg = load_package(data_dir, name)?;
+    let found = matching_versions(pkg, version);
+    if (found.len() == 0) {
+        return err(Error::new(format("not found: version '{}' of package '{}'", version, name,)));
+    }
+    return ok(found[0]);
+}
+
+/// 发布版本：写入 `.tlb` 文件并更新包元数据与包索引。`description` 非空时同步更新包描述。
+pub fn save_version(data_dir: String, rec: VersionRecord, description: String, bytes: [UInt8],) -> Result<Unit, Error> {
+    ensure_data_dirs(data_dir)?;
+    let vdir = version_dir(data_dir, rec.name, rec.version);
+    ensure_dir(vdir)?;
+    let file_path = vdir + "/" + rec.filename;
+    fs::write_bytes(file_path, bytes);
+    var pkg_name = rec.name;
+    var pkg_desc = "";
+    var existing: [VersionRecord] = [];
+    if (fs::exists(package_file(data_dir, rec.name))) {
+        let loaded = load_package(data_dir, rec.name)?;
+        pkg_name = loaded.name;
+        pkg_desc = loaded.description;
+        existing = loaded.versions;
+    }
+    if (description.len() > 0) {
+        pkg_desc = description;
+    }
+    var updated: [VersionRecord] = [];
+    var i = 0;
+    while (i < existing.len()) {
+        if (existing[i].version != rec.version) {
+            updated.push(existing[i]);
+        }
+        i += 1;
+    }
+    updated.push(rec);
+    let new_pkg = PackageRecord {
+        name: pkg_name,
+        description: pkg_desc,
+        versions: updated,
+    };
+    save_package(data_dir, new_pkg)?;
+    index_add(data_dir, rec.name)?;
+    return ok(());
+}
+
+/// 删除版本，返回剩余版本数；删除最后一个版本时同时移除包记录、包目录与索引项。
+pub fn delete_version(data_dir: String, name: String, version: String) -> Result<Int, Error> {
+    let pkg = load_package(data_dir, name)?;
+    var target_idx = -1;
+    var remaining: [VersionRecord] = [];
+    var i = 0;
+    while (i < pkg.versions.len()) {
+        if (pkg.versions[i].version == version) {
+            target_idx = i;
+        } else {
+            remaining.push(pkg.versions[i]);
+        }
+        i += 1;
+    }
+    if (target_idx < 0) {
+        return err(Error::new(format("not found: version '{}' of package '{}'", version, name,)));
+    }
+    let rec = pkg.versions[target_idx];
+    let vdir = version_dir(data_dir, name, version);
+    let file_path = vdir + "/" + rec.filename;
+    if (fs::exists(file_path)) {
+        fs::remove(file_path);
+    }
+    if (fs::is_dir(vdir)) {
+        fs::remove(vdir);
+    }
+    if (remaining.len() == 0) {
+        let pf = package_file(data_dir, name);
+        if (fs::exists(pf)) {
+            fs::remove(pf);
+        }
+        let versions_root = package_dir(data_dir, name) + "/versions";
+        if (fs::is_dir(versions_root)) {
+            fs::remove(versions_root);
+        }
+        let pdir = package_dir(data_dir, name);
+        if (fs::is_dir(pdir)) {
+            fs::remove(pdir);
+        }
+        index_remove(data_dir, name)?;
+    } else {
+        let new_pkg = PackageRecord {
+            name: pkg.name,
+            description: pkg.description,
+            versions: remaining,
+        };
+        save_package(data_dir, new_pkg)?;
+    }
+    return ok(remaining.len());
+}
+
+/// 读取版本对应的 `.tlb` 原始内容（返回值保留原始字节，未做 UTF-8 校验）。
+pub fn read_version_text(data_dir: String, rec: VersionRecord) -> Result<String, Error> {
+    let file_path = version_file_path(data_dir, rec);
+    if (!fs::exists(file_path)) {
+        return err(Error::new(format("not found: package file for '{}@{}'", rec.name, rec.version,)));
+    }
+    let text = fs::read_text(file_path)?;
+    return ok(text);
+}

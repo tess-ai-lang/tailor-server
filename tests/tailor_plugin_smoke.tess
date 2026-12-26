@@ -1,0 +1,478 @@
+// Tailor Server 插件/接口冒烟与同进程回环端到端测试
+// （仓库根目录运行：tessc run tests/tailor_plugin_smoke.tess）。
+//
+// 利用 tess_http 监听器 + 客户端在本进程内建立真实 TCP 回环，
+// 逐请求调用 api::handle_request 并写回响应，覆盖：
+// 健康检查、分片上传（含元数据/完成/中止/缺片重试）、查询/搜索、
+// 原始与 Base64 下载、鉴权、错误码、删除版本与包清理。
+
+import std::fs;
+import plugin::tess_http;
+import plugin::tess_json;
+import plugin::tess_zip;
+import plugin::tess_thread;
+import "../src/validate.tess" as validate;
+import "../src/api.tess" as api;
+import "../src/server.tess" as server;
+import "../src/store.tess" as store;
+
+fn expect_text(r: Result<String, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+            return "";
+        }
+    }
+}
+
+fn expect_int(r: Result<Int, Error>, ctx: String) -> Int {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+            return 0;
+        }
+    }
+}
+
+fn expect_bool(r: Result<Bool, Error>, ctx: String) -> Bool {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+            return false;
+        }
+    }
+}
+
+fn expect_unit(r: Result<Unit, Error>, ctx: String) -> Unit {
+    match (r) {
+        case ok(_) => {
+            return;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+            return;
+        }
+    }
+}
+
+fn expect_bytes(r: Result<[UInt8], Error>, ctx: String) -> [UInt8] {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+            var empty: [UInt8] = [];
+            return empty;
+        }
+    }
+}
+
+fn check(cond: Bool, msg: String) -> Unit {
+    if (!cond) {
+        panic(msg);
+    }
+    return;
+}
+
+fn status_of(resp: String) -> Int {
+    let st = tess_http::response_status(&resp);
+    return expect_int(st, "response status");
+}
+
+fn body_of(resp: String) -> String {
+    let b = tess_http::response_body(&resp);
+    return expect_text(b, "response body");
+}
+
+fn header_of(resp: String, name: String) -> String {
+    let h = tess_http::response_header(&resp, &name);
+    return expect_text(h, "response header " + name);
+}
+
+fn body_field(resp: String, pointer: String) -> String {
+    let body = body_of(resp);
+    let value = tess_json::json_pointer_get_string(&body, &pointer);
+    return expect_text(value, "json field " + pointer);
+}
+
+fn body_int(resp: String, pointer: String) -> Int {
+    let body = body_of(resp);
+    let value = tess_json::json_pointer_get_int(&body, &pointer);
+    return expect_int(value, "json int " + pointer);
+}
+
+fn error_code(resp: String) -> String {
+    return body_field(resp, "/error/code");
+}
+
+fn json_quote(text: String) -> String {
+    let q = tess_json::json_quote(&text);
+    return expect_text(q, "json quote");
+}
+
+fn auth_headers(token: String) -> String {
+    let empty = "";
+    let name = "Authorization".to_string();
+    let value = "Bearer " + token;
+    let set = tess_http::header_set(&empty, &name, &value);
+    return expect_text(set, "auth header");
+}
+
+fn exchange(listener: Int, port: Int, cfg: api::ServerConfig, method: String, path: String, headers: String, body: String,) -> String {
+    let host = "127.0.0.1";
+    let url = format("http://127.0.0.1:{}{}", port, path);
+    let request = expect_text(tess_http::build_request(&method, &url, &headers, &body), "build request");
+    let client = expect_int(tess_http::client_connect(&host, port, 5000), "client connect");
+    expect_int(tess_http::client_send_request(client, &request, 5000), "client send");
+    let stream = expect_int(tess_http::server_accept(listener, 5000), "server accept");
+    let raw = expect_text(tess_http::server_read_request(stream, 5000), "server read request");
+    let response = api::handle_request(raw, cfg);
+    expect_unit(server::write_response(stream, response, 5000), "server write response");
+    expect_unit(tess_http::server_close_stream(stream), "server close stream");
+    let reply = expect_text(tess_http::client_read_response(client, 5000), "client read response");
+    expect_unit(tess_http::client_close(client), "client close");
+    return reply;
+}
+
+fn get(listener: Int, port: Int, cfg: api::ServerConfig, path: String) -> String {
+    let empty = "";
+    return exchange(listener, port, cfg, "GET", path, empty, empty);
+}
+
+fn minimal_tlb(dir: String, alias: String) -> [UInt8] {
+    let archive = dir + "/minimal.tlb";
+    if (fs::exists(archive)) {
+        fs::remove(archive);
+    }
+    expect_unit(tess_zip::zip_create_archive(&archive), "create archive");
+    let tlb_json = format("{{\"schema\":\"tess-tlb/1\",\"alias\":{},\"target\":\"x86_64-pc-windows-msvc\",\"entry\":\"src/tess.{}.tess\",\"abiVersion\":1,\"files\":[\"tlb.json\",\"plugin.mb\"]}}", json_quote(alias), alias,);
+    let json_bytes = expect_bytes(tess_http::string_to_bytes(&tlb_json), "json bytes");
+    let tlb_json_name = "tlb.json".to_string();
+    expect_unit(tess_zip::zip_add_bytes(&archive, &tlb_json_name, &json_bytes, true), "add tlb.json");
+    let plugin_mb_name = "plugin.mb".to_string();
+    var code: [UInt8] = [1u8, 2u8, 3u8, 4u8];
+    expect_unit(tess_zip::zip_add_bytes(&archive, &plugin_mb_name, &code, true), "add plugin.mb");
+    let raw = expect_text(fs::read_text(archive), "read archive");
+    return expect_bytes(tess_http::string_to_bytes(&raw), "archive bytes");
+}
+
+struct UploadResult {
+    pub response: String,
+    pub upload_id: String,
+}
+
+fn begin_upload(listener: Int, port: Int, cfg: api::ServerConfig, headers: String, name: String, version: String, description: String, chunk_count: Int,) -> UploadResult {
+    let path = format("/api/v1/packages/{}/versions/{}/uploads", name, version);
+    let body = format("{{\"chunk_count\":{},\"description\":{}}}", chunk_count, json_quote(description));
+    let resp = exchange(listener, port, cfg, "POST", path, headers, body);
+    var upload_id = "";
+    if (status_of(resp) == 201) {
+        upload_id = body_field(resp, "/upload_id");
+    }
+    return UploadResult {
+        response: resp,
+        upload_id: upload_id
+    };
+}
+
+fn upload_chunk(listener: Int, port: Int, cfg: api::ServerConfig, headers: String, upload_id: String, index: Int, chunk_bytes: [UInt8],) -> String {
+    let path = format("/api/v1/uploads/{}/chunks/{}", upload_id, index);
+    let b64 = validate::base64_encode_bytes(&chunk_bytes);
+    return exchange(listener, port, cfg, "PUT", path, headers, b64);
+}
+
+fn complete_upload(listener: Int, port: Int, cfg: api::ServerConfig, headers: String, upload_id: String,) -> String {
+    let path = format("/api/v1/uploads/{}/complete", upload_id);
+    let empty = "";
+    return exchange(listener, port, cfg, "PUT", path, headers, empty);
+}
+
+/// 完整分片上传一个包版本，返回 complete 响应。
+fn upload_package(listener: Int, port: Int, cfg: api::ServerConfig, headers: String, name: String, version: String, description: String, bytes: [UInt8],) -> String {
+    let chunk_raw: Int = 12288;
+    var chunk_count = 1;
+    if (bytes.len() > chunk_raw) {
+        chunk_count = (bytes.len() + chunk_raw - 1) / chunk_raw;
+    }
+    let started = begin_upload(listener, port, cfg, headers, name, version, description, chunk_count,);
+    let create_resp = started.response;
+    let create_status = status_of(create_resp);
+    if (create_status != 201) {
+        return create_resp;
+    }
+    let upload_id = started.upload_id;
+    var index = 0;
+    while (index < chunk_count) {
+        let start = index * chunk_raw;
+        var end = start + chunk_raw;
+        if (end > bytes.len()) {
+            end = bytes.len();
+        }
+        let part = bytes.slice(start, end);
+        let chunk_resp = upload_chunk(listener, port, cfg, headers, upload_id, index, part);
+        check(status_of(chunk_resp) == 200, format("chunk {} upload failed: {}", index, body_of(chunk_resp)));
+        index += 1;
+    }
+    return complete_upload(listener, port, cfg, headers, upload_id);
+}
+
+/// 解析 `ip:port` 地址中的端口。
+fn port_of_addr(addr: String) -> Int {
+    let parts = addr.split(":");
+    let text = parts[parts.len() - 1];
+    match (text.parse_int()) {
+        case some(v) => {
+            return v;
+        }
+        case none => {
+            panic(format("invalid listen address: {}", addr));
+            return 0;
+        }
+    }
+}
+
+fn run_smoke() -> Result<Unit, Error> {
+    let tick = expect_int(tess_thread::thread_tick_ms(), "tick");
+    let data_dir = format("output/smoke-{}", tick);
+    store::ensure_data_dirs(data_dir)?;
+
+    let host = "127.0.0.1";
+    let listener = expect_int(tess_http::server_listen(&host, 0), "listen");
+    let addr = expect_text(tess_http::server_local_addr(listener), "local addr");
+    let port = port_of_addr(addr);
+    print(format("smoke listener: {}\n", addr));
+
+    let cfg = api::ServerConfig {
+        host: host,
+        port: port,
+        data_dir: data_dir,
+        token: "",
+        started_tick_ms: tick,
+    };
+    let cfg_auth = api::ServerConfig {
+        host: host,
+        port: port,
+        data_dir: data_dir,
+        token: "secret".to_string(),
+        started_tick_ms: tick,
+    };
+    let no_headers = "";
+    let good_auth = auth_headers("secret".to_string());
+    let bad_auth = auth_headers("wrong".to_string());
+
+    // 1. 健康检查
+    let health = get(listener, port, cfg, "/health");
+    check(status_of(health) == 200, "health status");
+    check(body_field(health, "/status") == "ok", "health status field");
+    check(body_field(health, "/service") == "tailor-server", "health service field");
+    check(body_field(health, "/version") == "0.1.0", "health version field");
+    check(body_int(health, "/packages") == 0, "health package count");
+
+    // 2. 准备 .tlb 并发布 0.1.0
+    let tlb_v1 = minimal_tlb(data_dir, "tess_demo");
+    let pub1 = upload_package(listener, port, cfg, no_headers, "tess.demo".to_string(), "0.1.0".to_string(), "Demo package".to_string(), tlb_v1,);
+    check(status_of(pub1) == 201, format("publish 0.1.0 status: {} {}", status_of(pub1), body_of(pub1)));
+    check(body_field(pub1, "/version") == "0.1.0", "published version");
+    check(body_field(pub1, "/alias") == "tess_demo", "published alias");
+    check(body_int(pub1, "/size") == tlb_v1.len(), "published size");
+    check(body_field(pub1, "/crc32").len() == 8, "published crc32 length");
+
+    // 3. 重复发布同名版本 -> 409
+    let dup = begin_upload(listener, port, cfg, no_headers, "tess.demo".to_string(), "0.1.0".to_string(), "".to_string(), 1,);
+    check(status_of(dup.response) == 409, "duplicate version 409");
+    check(error_code(dup.response) == "version_exists", "duplicate version code");
+
+    // 4. 发布 0.2.0，验证 latest 切换与描述更新
+    let tlb_v2 = minimal_tlb(data_dir, "tess_demo");
+    let pub2 = upload_package(listener, port, cfg, no_headers, "tess.demo".to_string(), "0.2.0".to_string(), "Updated description".to_string(), tlb_v2,);
+    check(status_of(pub2) == 201, "publish 0.2.0");
+
+    let list_resp = get(listener, port, cfg, "/api/v1/packages");
+    check(status_of(list_resp) == 200, "list status");
+    check(body_int(list_resp, "/total") == 1, "list total");
+    check(body_field(list_resp, "/packages/0/name") == "tess.demo", "list name");
+    check(body_field(list_resp, "/packages/0/latest") == "0.2.0", "list latest");
+    check(body_field(list_resp, "/packages/0/description") == "Updated description", "list description");
+
+    let search_hit = get(listener, port, cfg, "/api/v1/packages?q=DEMO");
+    check(body_int(search_hit, "/total") == 1, "search hit");
+    let search_miss = get(listener, port, cfg, "/api/v1/packages?q=zzz");
+    check(body_int(search_miss, "/total") == 0, "search miss");
+
+    let detail = get(listener, port, cfg, "/api/v1/packages/tess.demo");
+    check(status_of(detail) == 200, "detail status");
+    check(body_field(detail, "/latest") == "0.2.0", "detail latest");
+    check(body_int(detail, "/version_count") == 2, "detail version count");
+    check(body_field(detail, "/versions/0/version") == "0.2.0", "detail sorted first");
+    check(body_field(detail, "/versions/1/version") == "0.1.0", "detail sorted second");
+    let detail_body = body_of(detail);
+    let latest_ptr = "/versions/0/latest".to_string();
+    let latest_flag = expect_bool(tess_json::json_pointer_get_bool(&detail_body, &latest_ptr), "latest flag");
+    check(latest_flag, "detail latest flag");
+
+    let latest_meta = get(listener, port, cfg, "/api/v1/packages/tess.demo/versions/latest");
+    check(status_of(latest_meta) == 200, "latest meta status");
+    check(body_field(latest_meta, "/version") == "0.2.0", "latest meta version");
+
+    // 5. Base64 下载字节一致
+    let dl_b64 = get(listener, port, cfg, "/api/v1/packages/tess.demo/versions/0.1.0/download?encoding=base64");
+    check(status_of(dl_b64) == 200, "base64 download status");
+    check(body_field(dl_b64, "/encoding") == "base64", "base64 encoding field");
+    let b64_text = body_field(dl_b64, "/data");
+    let decoded = expect_bytes(validate::base64_decode_strict(b64_text), "decode download");
+    check(decoded.len() == tlb_v1.len(), "download length matches");
+    var same = true;
+    var i = 0;
+    while (i < tlb_v1.len()) {
+        if (decoded[i] != tlb_v1[i]) {
+            same = false;
+        }
+        i += 1;
+    }
+    check(same, "download bytes match original");
+
+    // 5b. Base64 分页下载（offset/limit）
+    let page = get(listener, port, cfg, "/api/v1/packages/tess.demo/versions/0.1.0/download?encoding=base64&offset=4&limit=8");
+    check(status_of(page) == 200, "paged download status");
+    check(body_int(page, "/offset") == 4, "paged download offset");
+    check(body_int(page, "/count") == 8, "paged download count");
+    check(body_int(page, "/total") == tlb_v1.len(), "paged download total");
+    let page_bytes = expect_bytes(validate::base64_decode_strict(body_field(page, "/data")), "decode page");
+    let expected_page = tlb_v1.slice(4, 12);
+    check(page_bytes.len() == 8 && page_bytes[0] == expected_page[0] && page_bytes[7] == expected_page[7], "paged download bytes");
+    let page_bad_offset = get(listener, port, cfg, "/api/v1/packages/tess.demo/versions/0.1.0/download?encoding=base64&offset=99999");
+    check(status_of(page_bad_offset) == 400 && error_code(page_bad_offset) == "invalid_argument", "offset out of range 400");
+    let page_bad_limit = get(listener, port, cfg, "/api/v1/packages/tess.demo/versions/0.1.0/download?encoding=base64&limit=0");
+    check(status_of(page_bad_limit) == 400 && error_code(page_bad_limit) == "invalid_argument", "limit zero 400");
+    let page_bad_text = get(listener, port, cfg, "/api/v1/packages/tess.demo/versions/0.1.0/download?encoding=base64&offset=abc");
+    check(status_of(page_bad_text) == 400 && error_code(page_bad_text) == "invalid_argument", "bad offset text 400");
+    let raw_with_range = get(listener, port, cfg, "/api/v1/packages/tess.demo/versions/0.1.0/download?offset=0&limit=8");
+    check(status_of(raw_with_range) == 400 && error_code(raw_with_range) == "invalid_argument", "raw with offset rejected");
+
+    // 6. 原始下载：状态与响应头（tess_http 客户端会把二进制体按 UTF-8 解码，故此处只校验头）
+    let dl_raw = get(listener, port, cfg, "/api/v1/packages/tess.demo/versions/0.1.0/download");
+    check(status_of(dl_raw) == 200, "raw download status");
+    check(header_of(dl_raw, "Content-Type".to_string()) == "application/octet-stream", "raw download content-type");
+    check(header_of(dl_raw, "X-Checksum-CRC32".to_string()) == body_field(pub1, "/crc32"), "raw download crc header");
+    check(header_of(dl_raw, "Content-Disposition".to_string()).contains("tess.demo.0.1.0.tlb"), "raw download filename");
+
+    let dl_latest = get(listener, port, cfg, "/api/v1/packages/tess.demo/versions/latest/download?encoding=base64");
+    check(status_of(dl_latest) == 200 && body_int(dl_latest, "/size") == tlb_v2.len(), "latest download size");
+
+    let dl_bad_enc = get(listener, port, cfg, "/api/v1/packages/tess.demo/versions/0.1.0/download?encoding=hex");
+    check(status_of(dl_bad_enc) == 400 && error_code(dl_bad_enc) == "invalid_argument", "bad encoding 400");
+
+    // 7. 鉴权
+    let denied = begin_upload(listener, port, cfg_auth, no_headers, "tess.auth".to_string(), "1.0.0".to_string(), "".to_string(), 1,);
+    check(status_of(denied.response) == 401 && error_code(denied.response) == "unauthorized", "missing token 401");
+    check(header_of(denied.response, "WWW-Authenticate".to_string()) == "Bearer", "www-authenticate header");
+    let wrong = begin_upload(listener, port, cfg_auth, bad_auth, "tess.auth".to_string(), "1.0.0".to_string(), "".to_string(), 1,);
+    check(status_of(wrong.response) == 401, "wrong token 401");
+    let allowed = begin_upload(listener, port, cfg_auth, good_auth, "tess.auth".to_string(), "1.0.0".to_string(), "".to_string(), 1,);
+    check(status_of(allowed.response) == 201, "valid token create upload 201");
+    let chunk_no_auth = upload_chunk(listener, port, cfg_auth, no_headers, allowed.upload_id, 0, tlb_v1.slice(0, 16),);
+    check(status_of(chunk_no_auth) == 401, "chunk without token 401");
+    let chunk_ok = upload_chunk(listener, port, cfg_auth, good_auth, allowed.upload_id, 0, tlb_v1.slice(0, 16),);
+    check(status_of(chunk_ok) == 200, "chunk with token 200");
+    let abort_no_auth = exchange(listener, port, cfg_auth, "DELETE", format("/api/v1/uploads/{}", allowed.upload_id), no_headers, "",);
+    check(status_of(abort_no_auth) == 401, "abort without token 401");
+    let abort_ok = exchange(listener, port, cfg_auth, "DELETE", format("/api/v1/uploads/{}", allowed.upload_id), good_auth, "",);
+    let abort_body = body_of(abort_ok);
+    let aborted_ptr = "/aborted".to_string();
+    let aborted_flag = expect_bool(tess_json::json_pointer_get_bool(&abort_body, &aborted_ptr), "aborted flag");
+    check(status_of(abort_ok) == 200 && aborted_flag, "abort with token 200");
+    let after_abort = get(listener, port, cfg_auth, format("/api/v1/uploads/{}", allowed.upload_id));
+    check(status_of(after_abort) == 404, "aborted upload 404");
+
+    // 8. 各类参数错误
+    let bad_name = begin_upload(listener, port, cfg, no_headers, "Bad_Name".to_string(), "1.0.0".to_string(), "".to_string(), 1,);
+    check(status_of(bad_name.response) == 400 && error_code(bad_name.response) == "invalid_name", "invalid name 400");
+    let bad_version = begin_upload(listener, port, cfg, no_headers, "good.pkg".to_string(), "1.0".to_string(), "".to_string(), 1,);
+    check(status_of(bad_version.response) == 400 && error_code(bad_version.response) == "invalid_version", "invalid version 400");
+
+    let bad_json_path = "/api/v1/packages/good.pkg/versions/1.0.0/uploads";
+    let bad_json = exchange(listener, port, cfg, "POST", bad_json_path.to_string(), no_headers, "{oops");
+    check(status_of(bad_json) == 400 && error_code(bad_json) == "invalid_json", "invalid json 400");
+    let missing_count = exchange(listener, port, cfg, "POST", bad_json_path.to_string(), no_headers, "{}");
+    check(status_of(missing_count) == 400 && error_code(missing_count) == "invalid_payload", "missing chunk_count 400");
+    let bad_count = exchange(listener, port, cfg, "POST", bad_json_path.to_string(), no_headers, "{\"chunk_count\":0}",);
+    check(status_of(bad_count) == 400 && error_code(bad_count) == "invalid_payload", "chunk_count 0 rejected");
+
+    // 9. 缺片保留会话 -> 补传后完成
+    let multi = begin_upload(listener, port, cfg, no_headers, "tess.multi".to_string(), "1.0.0".to_string(), "Multi chunk".to_string(), 2,);
+    check(status_of(multi.response) == 201, "multi create 201");
+    let multi_id = multi.upload_id;
+    let h1 = tlb_v1.slice(0, tlb_v1.len() / 2);
+    let h2 = tlb_v1.slice(tlb_v1.len() / 2, tlb_v1.len());
+    let c0 = upload_chunk(listener, port, cfg, no_headers, multi_id, 0, h1);
+    check(status_of(c0) == 200, "multi chunk 0");
+    let status_partial = get(listener, port, cfg, format("/api/v1/uploads/{}", multi_id));
+    check(status_of(status_partial) == 200 && body_int(status_partial, "/received_chunks") == 1, "upload status partial");
+    let too_early = complete_upload(listener, port, cfg, no_headers, multi_id);
+    check(status_of(too_early) == 400 && error_code(too_early) == "incomplete_upload", "incomplete upload 400");
+    let bad_chunk = upload_chunk(listener, port, cfg, no_headers, multi_id, 2, h2);
+    check(status_of(bad_chunk) == 400 && error_code(bad_chunk) == "invalid_chunk_index", "chunk out of range 400");
+    let bad_chunk_index = exchange(listener, port, cfg, "PUT", format("/api/v1/uploads/{}/chunks/01", multi_id), no_headers, "aGVsbG8=",);
+    check(status_of(bad_chunk_index) == 400 && error_code(bad_chunk_index) == "invalid_chunk_index", "leading zero index 400");
+    let bad_chunk_b64 = exchange(listener, port, cfg, "PUT", format("/api/v1/uploads/{}/chunks/1", multi_id), no_headers, "!!!",);
+    check(status_of(bad_chunk_b64) == 400 && error_code(bad_chunk_b64) == "invalid_base64", "bad chunk base64 400");
+    let c1 = upload_chunk(listener, port, cfg, no_headers, multi_id, 1, h2);
+    check(status_of(c1) == 200, "multi chunk 1");
+    let multi_done = complete_upload(listener, port, cfg, no_headers, multi_id);
+    check(status_of(multi_done) == 201, "multi complete 201");
+    check(body_field(multi_done, "/name") == "tess.multi", "multi complete name");
+    check(body_int(multi_done, "/size") == tlb_v1.len(), "multi complete size");
+
+    // 10. 非法 .tlb：校验失败并清理会话
+    let bad_tlb_bytes: [UInt8] = [104u8, 101u8, 108u8, 108u8, 111u8];
+    let bad_tlb = upload_package(listener, port, cfg, no_headers, "tess.bad".to_string(), "1.0.0".to_string(), "".to_string(), bad_tlb_bytes,);
+    check(status_of(bad_tlb) == 400 && error_code(bad_tlb) == "invalid_tlb", "invalid tlb 400");
+
+    // 11. 路由错误
+    let unknown = get(listener, port, cfg, "/api/v1/nope");
+    check(status_of(unknown) == 404 && error_code(unknown) == "not_found", "unknown route 404");
+    let method_not_allowed = exchange(listener, port, cfg, "POST", "/api/v1/packages".to_string(), no_headers, "");
+    check(status_of(method_not_allowed) == 405, "method not allowed 405");
+    check(header_of(method_not_allowed, "Allow".to_string()) == "GET", "405 Allow header");
+    let missing_pkg = get(listener, port, cfg, "/api/v1/packages/unknown.pkg");
+    check(status_of(missing_pkg) == 404 && error_code(missing_pkg) == "not_found", "missing package 404");
+    let bad_version_query = get(listener, port, cfg, "/api/v1/packages/tess.demo/versions/badver");
+    check(status_of(bad_version_query) == 400 && error_code(bad_version_query) == "invalid_version", "bad version 400");
+    let bad_upload_id = get(listener, port, cfg, "/api/v1/uploads/BAD_ID");
+    check(status_of(bad_upload_id) == 400 && error_code(bad_upload_id) == "invalid_upload_id", "bad upload id 400");
+
+    // 12. 删除版本与包清理
+    let del_no_auth = exchange(listener, port, cfg_auth, "DELETE", "/api/v1/packages/tess.demo/versions/0.2.0".to_string(), no_headers, "",);
+    check(status_of(del_no_auth) == 401, "delete without token 401");
+    let del_latest = exchange(listener, port, cfg, "DELETE", "/api/v1/packages/tess.demo/versions/latest".to_string(), no_headers, "",);
+    check(status_of(del_latest) == 400 && error_code(del_latest) == "invalid_version", "delete latest rejected");
+    let del_one = exchange(listener, port, cfg, "DELETE", "/api/v1/packages/tess.demo/versions/0.2.0".to_string(), no_headers, "",);
+    check(status_of(del_one) == 200 && body_int(del_one, "/remaining_versions") == 1, "delete 0.2.0");
+    let latest_after = get(listener, port, cfg, "/api/v1/packages/tess.demo/versions/latest");
+    check(status_of(latest_after) == 200 && body_field(latest_after, "/version") == "0.1.0", "latest falls back");
+    let del_again = exchange(listener, port, cfg, "DELETE", "/api/v1/packages/tess.demo/versions/0.2.0".to_string(), no_headers, "",);
+    check(status_of(del_again) == 404, "delete missing version 404");
+    let del_last = exchange(listener, port, cfg, "DELETE", "/api/v1/packages/tess.demo/versions/0.1.0".to_string(), no_headers, "",);
+    check(status_of(del_last) == 200 && body_int(del_last, "/remaining_versions") == 0, "delete last version");
+    let gone = get(listener, port, cfg, "/api/v1/packages/tess.demo");
+    check(status_of(gone) == 404, "package removed after last delete");
+
+    expect_unit(tess_http::server_close_listener(listener), "close listener");
+    return ok(());
+}
+
+fn main() -> Result<Unit, Error> {
+    run_smoke()?;
+    print("tailor plugin smoke: ok\n");
+    return ok(());
+}

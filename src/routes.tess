@@ -1,0 +1,163 @@
+// Tailor Server 纯逻辑层：HTTP 路由匹配。
+// 将方法 + 原始路径映射为 Route，并给出 405 响应的 Allow 头值。
+
+import std::string;
+import "validate.tess" as validate;
+
+pub enum Route {
+    Health,
+    ListPackages,
+    PackageDetail(String),
+    VersionMeta(String, String),
+    Download(String, String),
+    DeleteVersion(String, String),
+    CreateUpload(String, String),
+    UploadStatus(String),
+    UploadChunk(String, String),
+    CompleteUpload(String),
+    AbortUpload(String),
+    NotFound,
+    MethodNotAllowed(String),
+    InvalidPath,
+}
+
+fn path_segments(path: String) -> Result<[String], Error> {
+    var empty_segments: [String] = [];
+    if (path.len() == 0) {
+        return ok(empty_segments);
+    }
+    if (!path.starts_with("/")) {
+        return err(Error::new("path must start with '/'"));
+    }
+    if (path == "/") {
+        return ok(empty_segments);
+    }
+    let raw_parts = path.split("/");
+    var start = 1;
+    var end = raw_parts.len();
+    while (end > start + 1 && raw_parts[end - 1].len() == 0) {
+        end -= 1;
+    }
+    var segs: [String] = [];
+    var i = start;
+    while (i < end) {
+        let part = raw_parts[i];
+        if (part.len() == 0) {
+            return err(Error::new("empty path segment"));
+        }
+        let decoded = validate::percent_decode(part)?;
+        segs.push(decoded);
+        i += 1;
+    }
+    return ok(segs);
+}
+
+fn not_allowed(allow: String) -> Route {
+    return Route::MethodNotAllowed(allow);
+}
+
+/// 路由表（`/api/v1` 前缀）：
+/// - `GET    /health`
+/// - `GET    /api/v1/packages`
+/// - `GET    /api/v1/packages/{name}`
+/// - `GET    /api/v1/packages/{name}/versions/{version}`
+/// - `DELETE /api/v1/packages/{name}/versions/{version}`
+/// - `GET    /api/v1/packages/{name}/versions/{version}/download`
+/// - `POST   /api/v1/packages/{name}/versions/{version}/uploads`
+/// - `GET    /api/v1/uploads/{id}`
+/// - `DELETE /api/v1/uploads/{id}`
+/// - `PUT    /api/v1/uploads/{id}/chunks/{index}`
+/// - `PUT    /api/v1/uploads/{id}/complete`
+pub fn match_route(method: String, path: String) -> Route {
+    var segs: [String] = [];
+    match (path_segments(path)) {
+        case ok(v) => {
+            segs = v;
+        }
+        case err(_) => {
+            return Route::InvalidPath;
+        }
+    }
+    let count = segs.len();
+    if (count == 1 && segs[0] == "health") {
+        if (method == "GET") {
+            return Route::Health;
+        }
+        let allow = "GET".to_string();
+        return not_allowed(allow);
+    }
+    if (count >= 3 && segs[0] == "api" && segs[1] == "v1" && segs[2] == "packages") {
+        if (count == 3) {
+            if (method == "GET") {
+                return Route::ListPackages;
+            }
+            let allow = "GET".to_string();
+            return not_allowed(allow);
+        }
+        if (count == 4) {
+            if (method == "GET") {
+                return Route::PackageDetail(segs[3]);
+            }
+            let allow = "GET".to_string();
+            return not_allowed(allow);
+        }
+        if (count == 6 && segs[4] == "versions") {
+            let name = segs[3];
+            let version = segs[5];
+            if (method == "GET") {
+                return Route::VersionMeta(name, version);
+            }
+            if (method == "DELETE") {
+                return Route::DeleteVersion(name, version);
+            }
+            let allow = "GET, DELETE".to_string();
+            return not_allowed(allow);
+        }
+        if (count == 7 && segs[4] == "versions" && segs[6] == "uploads") {
+            let name = segs[3];
+            let version = segs[5];
+            if (method == "POST") {
+                return Route::CreateUpload(name, version);
+            }
+            let allow = "POST".to_string();
+            return not_allowed(allow);
+        }
+        if (count == 7 && segs[4] == "versions" && segs[6] == "download") {
+            if (method == "GET") {
+                return Route::Download(segs[3], segs[5]);
+            }
+            let allow = "GET".to_string();
+            return not_allowed(allow);
+        }
+        return Route::NotFound;
+    }
+    if (count >= 4 && segs[0] == "api" && segs[1] == "v1" && segs[2] == "uploads") {
+        let upload_id = segs[3];
+        if (count == 4) {
+            if (method == "GET") {
+                return Route::UploadStatus(upload_id);
+            }
+            if (method == "DELETE") {
+                return Route::AbortUpload(upload_id);
+            }
+            let allow = "GET, DELETE".to_string();
+            return not_allowed(allow);
+        }
+        if (count == 5 && segs[4] == "complete") {
+            if (method == "PUT") {
+                return Route::CompleteUpload(upload_id);
+            }
+            let allow = "PUT".to_string();
+            return not_allowed(allow);
+        }
+        if (count == 6 && segs[4] == "chunks") {
+            if (method == "PUT") {
+                return Route::UploadChunk(upload_id, segs[5]);
+            }
+            let allow = "PUT".to_string();
+            return not_allowed(allow);
+        }
+        return Route::NotFound;
+    }
+    return Route::NotFound;
+}

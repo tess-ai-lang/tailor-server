@@ -1,0 +1,187 @@
+// Tailor Server 分片上传会话层：上传会话创建/读取、分片落盘、合并与清理。
+//
+// 布局（位于 data_dir/tmp/uploads/<upload_id>/）：
+//   session.json         {"id","name","version","description","chunk_count"}
+//   <index>.part         第 index 片（0 起始）解码后的原始字节
+//
+// 采用分片上传是因为 tess_http 服务端读取请求体时按 UTF-8 逐字符解码
+// （bytes_to_string 为 O(n^2)），单次请求体必须保持较小（<= 16384 Base64 字符）。
+
+import std::fs;
+import std::string;
+import plugin::tess_json;
+import "store.tess" as store;
+
+pub struct UploadSession {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub chunk_count: Int,
+}
+
+pub fn uploads_root(data_dir: String) -> String {
+    return data_dir + "/tmp/uploads";
+}
+
+pub fn session_dir(data_dir: String, upload_id: String) -> String {
+    return uploads_root(data_dir) + "/" + upload_id;
+}
+
+pub fn session_file(data_dir: String, upload_id: String) -> String {
+    return session_dir(data_dir, upload_id) + "/session.json";
+}
+
+pub fn chunk_file(data_dir: String, upload_id: String, index: Int) -> String {
+    return session_dir(data_dir, upload_id) + "/" + index.to_string() + ".part";
+}
+
+fn quote(text: String) -> String {
+    match (tess_json::json_quote(&text)) {
+        case ok(v) => {
+            return v;
+        }
+        case err(_) => {
+            return "\"\"";
+        }
+    }
+}
+
+fn json_string(doc: String, pointer: String) -> String {
+    match (tess_json::json_pointer_get_string(&doc, &pointer)) {
+        case ok(v) => {
+            return v;
+        }
+        case err(_) => {
+            return "";
+        }
+    }
+}
+
+fn json_int(doc: String, pointer: String) -> Int {
+    match (tess_json::json_pointer_get_int(&doc, &pointer)) {
+        case ok(v) => {
+            return v;
+        }
+        case err(_) => {
+            return 0;
+        }
+    }
+}
+
+fn session_to_json(session: UploadSession) -> String {
+    return format("{{\"id\":{},\"name\":{},\"version\":{},\"description\":{},\"chunk_count\":{}}}", quote(session.id), quote(session.name), quote(session.version), quote(session.description), session.chunk_count,);
+}
+
+/// 创建上传会话；`seed` 为当前毫秒 tick，用于生成唯一会话 ID。
+pub fn create_session(data_dir: String, seed: Int, name: String, version: String, description: String, chunk_count: Int,) -> Result<UploadSession, Error> {
+    store::ensure_data_dirs(data_dir)?;
+    let root = uploads_root(data_dir);
+    store::ensure_dir(root)?;
+    var attempt = 1;
+    var upload_id = format("u{}-{}", seed, attempt);
+    while (fs::exists(session_dir(data_dir, upload_id))) {
+        attempt += 1;
+        if (attempt > 1000) {
+            return err(Error::new("internal error: cannot allocate upload id"));
+        }
+        upload_id = format("u{}-{}", seed, attempt);
+    }
+    let dir = session_dir(data_dir, upload_id);
+    store::ensure_dir(dir)?;
+    let session = UploadSession {
+        id: upload_id,
+        name: name,
+        version: version,
+        description: description,
+        chunk_count: chunk_count,
+    };
+    let text = session_to_json(session);
+    fs::write_text(session_file(data_dir, upload_id), text);
+    return ok(session);
+}
+
+/// 读取上传会话（不存在返回 `not found:` 错误）。
+pub fn load_session(data_dir: String, upload_id: String) -> Result<UploadSession, Error> {
+    let path = session_file(data_dir, upload_id);
+    if (!fs::exists(path)) {
+        return err(Error::new(format("not found: upload '{}'", upload_id)));
+    }
+    let doc = fs::read_text(path)?;
+    let p_id = "/id".to_string();
+    let p_name = "/name".to_string();
+    let p_version = "/version".to_string();
+    let p_desc = "/description".to_string();
+    let p_count = "/chunk_count".to_string();
+    let session = UploadSession {
+        id: json_string(doc, p_id),
+        name: json_string(doc, p_name),
+        version: json_string(doc, p_version),
+        description: json_string(doc, p_desc),
+        chunk_count: json_int(doc, p_count),
+    };
+    return ok(session);
+}
+
+pub fn chunk_exists(data_dir: String, upload_id: String, index: Int) -> Bool {
+    return fs::exists(chunk_file(data_dir, upload_id, index));
+}
+
+pub fn received_chunks(data_dir: String, upload_id: String, chunk_count: Int) -> Int {
+    var count = 0;
+    var i = 0;
+    while (i < chunk_count) {
+        if (chunk_exists(data_dir, upload_id, i)) {
+            count += 1;
+        }
+        i += 1;
+    }
+    return count;
+}
+
+pub fn write_chunk(data_dir: String, upload_id: String, index: Int, bytes: [UInt8],) -> Result<Int, Error> {
+    let path = chunk_file(data_dir, upload_id, index);
+    fs::write_bytes(path, bytes);
+    return ok(bytes.len());
+}
+
+/// 按序合并全部已上传分片为完整字节数组；缺片返回 `invalid argument:` 错误（会话保留）。
+pub fn assemble(data_dir: String, session: UploadSession) -> Result<[UInt8], Error> {
+    var out: [UInt8] = [];
+    var i = 0;
+    while (i < session.chunk_count) {
+        let path = chunk_file(data_dir, session.id, i);
+        if (!fs::exists(path)) {
+            return err(Error::new(format("missing chunk {}", i)));
+        }
+        let text = fs::read_text(path)?;
+        var j = 0;
+        while (j < text.len()) {
+            out.push(string::byte_at(text, j) as UInt8);
+            j += 1;
+        }
+        i += 1;
+    }
+    return ok(out);
+}
+
+/// 清理上传会话目录（分片、session.json 与目录本身；幂等）。
+pub fn cleanup_session(data_dir: String, upload_id: String, chunk_count: Int) -> Result<Unit, Error> {
+    var i = 0;
+    while (i < chunk_count) {
+        let path = chunk_file(data_dir, upload_id, i);
+        if (fs::exists(path)) {
+            fs::remove(path);
+        }
+        i += 1;
+    }
+    let sf = session_file(data_dir, upload_id);
+    if (fs::exists(sf)) {
+        fs::remove(sf);
+    }
+    let dir = session_dir(data_dir, upload_id);
+    if (fs::is_dir(dir)) {
+        fs::remove(dir);
+    }
+    return ok(());
+}

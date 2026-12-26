@@ -1,0 +1,925 @@
+// Tailor Server API 层：路由分发、写操作鉴权、JSON 解析/构造、
+// 分片上传会话、查询/下载/删除处理。
+
+import std::fs;
+import plugin::tess_http;
+import plugin::tess_json;
+import plugin::tess_thread;
+import plugin::tess_zip;
+import "validate.tess" as validate;
+import "routes.tess" as routes;
+import "store.tess" as store;
+import "tlbcheck.tess" as tlbcheck;
+import "uploads.tess" as uploads;
+
+pub const SERVICE_NAME: String = "tailor-server";
+pub const SERVICE_VERSION: String = "0.1.0";
+pub const MAX_TLB_BYTES: Int = 16777216;
+pub const MAX_DESCRIPTION_LEN: Int = 2000;
+
+pub struct ServerConfig {
+    pub host: String,
+    pub port: Int,
+    pub data_dir: String,
+    pub token: String,
+    pub started_tick_ms: Int,
+}
+
+pub struct HeaderPair {
+    pub name: String,
+    pub value: String,
+}
+
+pub struct HttpResponse {
+    pub status: Int,
+    pub content_type: String,
+    pub headers: [HeaderPair],
+    pub body: String,
+}
+
+struct ResolvedVersion {
+    pub rec: store::VersionRecord,
+    pub latest: String,
+}
+
+// ---- 响应构造 ----
+
+fn quote_text(text: String) -> String {
+    match (tess_json::json_quote(&text)) {
+        case ok(v) => {
+            return v;
+        }
+        case err(_) => {
+            return "\"\"";
+        }
+    }
+}
+
+fn json_response(status: Int, body: String) -> HttpResponse {
+    let hs: [HeaderPair] = [];
+    let ct = "application/json; charset=utf-8".to_string();
+    return HttpResponse {
+        status: status,
+        content_type: ct,
+        headers: hs,
+        body: body,
+    };
+}
+
+/// 构造统一错误响应：`{"error":{"code":"...","message":"..."}}`。
+pub fn error_response(status: Int, code: String, message: String) -> HttpResponse {
+    let body = format("{{\"error\":{{\"code\":{},\"message\":{}}}}}", quote_text(code), quote_text(message),);
+    return json_response(status, body);
+}
+
+fn error_response_with_header(status: Int, code: String, message: String, header_name: String, header_value: String,) -> HttpResponse {
+    var hs: [HeaderPair] = [];
+    hs.push(HeaderPair {
+        name: header_name,
+        value: header_value,
+    });
+    let body = format("{{\"error\":{{\"code\":{},\"message\":{}}}}}", quote_text(code), quote_text(message),);
+    let ct = "application/json; charset=utf-8".to_string();
+    return HttpResponse {
+        status: status,
+        content_type: ct,
+        headers: hs,
+        body: body,
+    };
+}
+
+fn map_store_error(e: Error) -> HttpResponse {
+    if (e.message.starts_with("not found:")) {
+        return error_response(404, "not_found".to_string(), e.message);
+    }
+    return error_response(500, "internal_error".to_string(), e.message);
+}
+
+// ---- 请求解析 ----
+
+fn safe_request_method(request: String) -> String {
+    match (tess_http::request_method(&request)) {
+        case ok(v) => {
+            return v;
+        }
+        case err(_) => {
+            return "";
+        }
+    }
+}
+
+fn safe_request_path(request: String) -> String {
+    match (tess_http::request_path(&request)) {
+        case ok(v) => {
+            return v;
+        }
+        case err(_) => {
+            return "";
+        }
+    }
+}
+
+fn safe_request_query(request: String) -> String {
+    match (tess_http::request_query(&request)) {
+        case ok(v) => {
+            return v;
+        }
+        case err(_) => {
+            return "";
+        }
+    }
+}
+
+fn safe_request_headers(request: String) -> String {
+    match (tess_http::request_headers(&request)) {
+        case ok(v) => {
+            return v;
+        }
+        case err(_) => {
+            return "";
+        }
+    }
+}
+
+fn safe_header_get(headers: String, name: String) -> String {
+    match (tess_http::header_get(&headers, &name)) {
+        case ok(v) => {
+            return v;
+        }
+        case err(_) => {
+            return "";
+        }
+    }
+}
+
+fn safe_query_get(query: String, name: String) -> String {
+    match (tess_http::query_get(&query, &name)) {
+        case ok(v) => {
+            return v;
+        }
+        case err(_) => {
+            return "";
+        }
+    }
+}
+
+fn tick_now() -> Int {
+    match (tess_thread::thread_tick_ms()) {
+        case ok(v) => {
+            return v;
+        }
+        case err(_) => {
+            return 0;
+        }
+    }
+}
+
+/// 将字节数组经临时文件转换为 String（绕开 Tess 字符串拼接的二次复杂度，
+/// 适用于较大的 ASCII 数据如 Base64 文本）。
+fn bytes_to_text_via_file(cfg: ServerConfig, bytes: [UInt8]) -> Result<String, Error> {
+    store::ensure_data_dirs(cfg.data_dir)?;
+    let tmp_path = cfg.data_dir + "/tmp/encode.tmp";
+    fs::write_bytes(tmp_path, bytes);
+    let read_result = fs::read_text(tmp_path);
+    if (fs::exists(tmp_path)) {
+        fs::remove(tmp_path);
+    }
+    let text = read_result?;
+    return ok(text);
+}
+
+// ---- 鉴权 ----
+
+fn unauthorized_response() -> HttpResponse {
+    return error_response_with_header(401, "unauthorized".to_string(), "missing or invalid bearer token".to_string(), "WWW-Authenticate".to_string(), "Bearer".to_string(),);
+}
+
+fn is_authorized(cfg: ServerConfig, headers: String) -> Bool {
+    if (cfg.token.len() == 0) {
+        return true;
+    }
+    let header_name = "Authorization".to_string();
+    let provided = safe_header_get(headers, header_name);
+    let expected = "Bearer " + cfg.token;
+    return provided == expected;
+}
+
+// ---- 公共辅助 ----
+
+fn invalid_name_response(name: String) -> HttpResponse {
+    return error_response(400, "invalid_name".to_string(), format("invalid package name: '{}'", name),);
+}
+
+fn invalid_version_response(version: String) -> HttpResponse {
+    return error_response(400, "invalid_version".to_string(), format("invalid version: '{}'", version),);
+}
+
+fn invalid_upload_id_response(upload_id: String) -> HttpResponse {
+    return error_response(400, "invalid_upload_id".to_string(), format("invalid upload id: '{}'", upload_id),);
+}
+
+fn versions_of(pkg: store::PackageRecord) -> [String] {
+    var out: [String] = [];
+    var i = 0;
+    while (i < pkg.versions.len()) {
+        out.push(pkg.versions[i].version);
+        i += 1;
+    }
+    return out;
+}
+
+fn version_json(rec: store::VersionRecord, latest: String) -> String {
+    var is_latest = "false";
+    if (rec.version == latest) {
+        is_latest = "true";
+    }
+    return format("{{\"name\":{},\"version\":{},\"filename\":{},\"alias\":{},\"target\":{},\"entry\":{},\"abi_version\":{},\"size\":{},\"crc32\":{},\"files_count\":{},\"latest\":{}}}", quote_text(rec.name), quote_text(rec.version), quote_text(rec.filename), quote_text(rec.alias), quote_text(rec.target), quote_text(rec.entry), rec.abi_version, rec.size, quote_text(rec.crc32), rec.files_count, is_latest,);
+}
+
+fn resolve_version(cfg: ServerConfig, name: String, requested: String,) -> Result<ResolvedVersion, Error> {
+    let pkg = store::load_package(cfg.data_dir, name)?;
+    let latest = validate::latest_of(versions_of(pkg));
+    var version = requested;
+    if (requested == "latest") {
+        version = latest;
+    }
+    if (version.len() == 0) {
+        return err(Error::new(format("not found: package '{}' has no versions", name)));
+    }
+    let rec = store::find_version(cfg.data_dir, name, version)?;
+    return ok(ResolvedVersion {
+        rec: rec,
+        latest: latest
+    });
+}
+
+// ---- 健康检查与查询端点 ----
+
+fn handle_health(cfg: ServerConfig) -> HttpResponse {
+    let elapsed = tick_now() - cfg.started_tick_ms;
+    let count = store::count_packages(cfg.data_dir);
+    let service_name: String = SERVICE_NAME;
+    let service_version: String = SERVICE_VERSION;
+    let body = format("{{\"status\":\"ok\",\"service\":{},\"version\":{},\"packages\":{},\"uptime_ms\":{}}}", quote_text(service_name), quote_text(service_version), count, elapsed,);
+    return json_response(200, body);
+}
+
+fn handle_list_packages(cfg: ServerConfig, query: String) -> HttpResponse {
+    let q_key = "q".to_string();
+    let q = safe_query_get(query, q_key).trim();
+    var names: [String] = [];
+    match (store::package_names(cfg.data_dir)) {
+        case ok(v) => {
+            names = v;
+        }
+        case err(e) => {
+            return error_response(500, "internal_error".to_string(), e.message);
+        }
+    }
+    var items = "";
+    var total = 0;
+    var i = 0;
+    while (i < names.len()) {
+        match (store::load_package(cfg.data_dir, names[i])) {
+            case ok(pkg) => {
+                let desc = pkg.description;
+                var matched = q.len() == 0;
+                if (!matched) {
+                    if (validate::contains_ignore_case(pkg.name, q)) {
+                        matched = true;
+                    } else if (validate::contains_ignore_case(desc, q)) {
+                        matched = true;
+                    }
+                }
+                if (matched) {
+                    let latest = validate::latest_of(versions_of(pkg));
+                    if (total > 0) {
+                        items = items + ",";
+                    }
+                    items = items + format("{{\"name\":{},\"description\":{},\"latest\":{},\"version_count\":{}}}", quote_text(pkg.name), quote_text(desc), quote_text(latest), pkg.versions.len(),);
+                    total += 1;
+                }
+            }
+            case err(e) => {
+                return error_response(500, "internal_error".to_string(), e.message);
+            }
+        }
+        i += 1;
+    }
+    let body = format("{{\"total\":{},\"packages\":[{}]}}", total, items);
+    return json_response(200, body);
+}
+
+fn handle_package_detail(cfg: ServerConfig, name: String) -> HttpResponse {
+    if (!validate::is_valid_package_name(name)) {
+        return invalid_name_response(name);
+    }
+    let pkg_res = store::load_package(cfg.data_dir, name);
+    var pkg = store::PackageRecord {
+        name: "",
+        description: "",
+        versions: [],
+    };
+    match (pkg_res) {
+        case ok(v) => {
+            pkg = v;
+        }
+        case err(e) => {
+            return map_store_error(e);
+        }
+    }
+    let sorted = validate::sort_versions_desc(versions_of(pkg));
+    let latest = validate::latest_of(sorted);
+    var items = "";
+    var i = 0;
+    while (i < sorted.len()) {
+        match (store::find_version(cfg.data_dir, name, sorted[i])) {
+            case ok(rec) => {
+                if (i > 0) {
+                    items = items + ",";
+                }
+                items = items + version_json(rec, latest);
+            }
+            case err(e) => {
+                return map_store_error(e);
+            }
+        }
+        i += 1;
+    }
+    let body = format("{{\"name\":{},\"description\":{},\"latest\":{},\"version_count\":{},\"versions\":[{}]}}", quote_text(pkg.name), quote_text(pkg.description), quote_text(latest), sorted.len(), items,);
+    return json_response(200, body);
+}
+
+fn handle_version_meta(cfg: ServerConfig, name: String, requested: String) -> HttpResponse {
+    if (!validate::is_valid_package_name(name)) {
+        return invalid_name_response(name);
+    }
+    if (requested != "latest" && !validate::is_valid_version(requested)) {
+        return invalid_version_response(requested);
+    }
+    match (resolve_version(cfg, name, requested)) {
+        case ok(resolved) => {
+            let body = version_json(resolved.rec, resolved.latest);
+            return json_response(200, body);
+        }
+        case err(e) => {
+            return map_store_error(e);
+        }
+    }
+}
+
+// ---- 下载端点 ----
+
+fn handle_download(cfg: ServerConfig, name: String, requested: String, query: String) -> HttpResponse {
+    if (!validate::is_valid_package_name(name)) {
+        return invalid_name_response(name);
+    }
+    if (requested != "latest" && !validate::is_valid_version(requested)) {
+        return invalid_version_response(requested);
+    }
+    let enc_key = "encoding".to_string();
+    let encoding = safe_query_get(query, enc_key).trim();
+    let offset_key = "offset".to_string();
+    let limit_key = "limit".to_string();
+    let offset_text = safe_query_get(query, offset_key).trim();
+    let limit_text = safe_query_get(query, limit_key).trim();
+    var resolved = ResolvedVersion {
+        rec: store::VersionRecord {
+            name: "",
+            version: "",
+            filename: "",
+            alias: "",
+            target: "",
+            entry: "",
+            abi_version: 0,
+            size: 0,
+            crc32: "",
+            files_count: 0,
+        },
+        latest: "",
+    };
+    match (resolve_version(cfg, name, requested)) {
+        case ok(v) => {
+            resolved = v;
+        }
+        case err(e) => {
+            return map_store_error(e);
+        }
+    }
+    let rec = resolved.rec;
+    var text = "";
+    match (store::read_version_text(cfg.data_dir, rec)) {
+        case ok(v) => {
+            text = v;
+        }
+        case err(e) => {
+            return map_store_error(e);
+        }
+    }
+    if (encoding == "base64") {
+        var offset = 0;
+        if (offset_text.len() > 0) {
+            match (offset_text.parse_int()) {
+                case some(v) => {
+                    offset = v;
+                }
+                case none => {
+                    return error_response(400, "invalid_argument".to_string(), format("invalid offset: '{}'", offset_text),);
+                }
+            }
+        }
+        if (offset < 0 || offset > rec.size) {
+            return error_response(400, "invalid_argument".to_string(), format("offset {} is out of range 0..{}", offset, rec.size),);
+        }
+        var limit = rec.size - offset;
+        if (limit_text.len() > 0) {
+            match (limit_text.parse_int()) {
+                case some(v) => {
+                    limit = v;
+                }
+                case none => {
+                    return error_response(400, "invalid_argument".to_string(), format("invalid limit: '{}'", limit_text),);
+                }
+            }
+        }
+        if (limit <= 0) {
+            return error_response(400, "invalid_argument".to_string(), "limit must be positive".to_string(),);
+        }
+        var end = offset + limit;
+        if (end > rec.size) {
+            end = rec.size;
+        }
+        var bytes: [UInt8] = [];
+        match (tess_http::string_to_bytes(&text)) {
+            case ok(v) => {
+                bytes = v;
+            }
+            case err(e) => {
+                return error_response(500, "internal_error".to_string(), e.message);
+            }
+        }
+        let part = bytes.slice(offset, end);
+        let encoded_bytes = validate::base64_encode_array(&part);
+        var encoded = "";
+        match (bytes_to_text_via_file(cfg, encoded_bytes)) {
+            case ok(v) => {
+                encoded = v;
+            }
+            case err(e) => {
+                return error_response(500, "internal_error".to_string(), e.message);
+            }
+        }
+        let count = end - offset;
+        let body = format("{{\"name\":{},\"version\":{},\"filename\":{},\"size\":{},\"crc32\":{},\"encoding\":\"base64\",\"offset\":{},\"count\":{},\"total\":{},\"data\":\"{}\"}}", quote_text(rec.name), quote_text(rec.version), quote_text(rec.filename), rec.size, quote_text(rec.crc32), offset, count, rec.size, encoded,);
+        return json_response(200, body);
+    }
+    if (encoding.len() == 0 || encoding == "raw") {
+        if (offset_text.len() > 0 || limit_text.len() > 0) {
+            return error_response(400, "invalid_argument".to_string(), "offset/limit are only supported with encoding=base64".to_string(),);
+        }
+        var hs: [HeaderPair] = [];
+        let cd_name = "Content-Disposition".to_string();
+        let cd_value = format("attachment; filename=\"{}\"", rec.filename);
+        hs.push(HeaderPair {
+            name: cd_name,
+            value: cd_value,
+        });
+        let crc_name = "X-Checksum-CRC32".to_string();
+        hs.push(HeaderPair {
+            name: crc_name,
+            value: rec.crc32,
+        });
+        let ct = "application/octet-stream".to_string();
+        return HttpResponse {
+            status: 200,
+            content_type: ct,
+            headers: hs,
+            body: text,
+        };
+    }
+    return error_response(400, "invalid_argument".to_string(), format("unsupported encoding: '{}'", encoding),);
+}
+
+// ---- 删除版本 ----
+
+fn handle_delete_version(cfg: ServerConfig, name: String, version: String, headers: String,) -> HttpResponse {
+    if (!is_authorized(cfg, headers)) {
+        return unauthorized_response();
+    }
+    if (!validate::is_valid_package_name(name)) {
+        return invalid_name_response(name);
+    }
+    if (version == "latest" || !validate::is_valid_version(version)) {
+        return invalid_version_response(version);
+    }
+    match (store::delete_version(cfg.data_dir, name, version)) {
+        case ok(remaining) => {
+            let body = format("{{\"name\":{},\"version\":{},\"deleted\":true,\"remaining_versions\":{}}}", quote_text(name), quote_text(version), remaining,);
+            return json_response(200, body);
+        }
+        case err(e) => {
+            return map_store_error(e);
+        }
+    }
+}
+
+// ---- 分片上传端点 ----
+
+fn handle_create_upload(cfg: ServerConfig, name: String, version: String, headers: String, body: String,) -> HttpResponse {
+    if (!is_authorized(cfg, headers)) {
+        return unauthorized_response();
+    }
+    if (!validate::is_valid_package_name(name)) {
+        return invalid_name_response(name);
+    }
+    if (!validate::is_valid_version(version)) {
+        return invalid_version_response(version);
+    }
+    if (store::version_exists(cfg.data_dir, name, version)) {
+        return error_response(409, "version_exists".to_string(), format("version '{}' of package '{}' already exists", version, name),);
+    }
+    match (tess_json::json_validate(&body)) {
+        case ok(v) => {
+            if (!v) {
+                return error_response(400, "invalid_json".to_string(), "request body is not valid JSON".to_string());
+            }
+        }
+        case err(e) => {
+            return error_response(400, "invalid_json".to_string(), format("request body is not valid JSON: {}", e.message),);
+        }
+    }
+    var root_type = "";
+    match (tess_json::json_type(&body)) {
+        case ok(v) => {
+            root_type = v;
+        }
+        case err(e) => {
+            return error_response(400, "invalid_json".to_string(), e.message);
+        }
+    }
+    if (root_type != "object") {
+        return error_response(400, "invalid_payload".to_string(), "request body must be a JSON object".to_string(),);
+    }
+    let p_count = "/chunk_count".to_string();
+    var has_count = false;
+    match (tess_json::json_pointer_exists(&body, &p_count)) {
+        case ok(v) => {
+            has_count = v;
+        }
+        case err(e) => {
+            return error_response(400, "invalid_json".to_string(), e.message);
+        }
+    }
+    if (!has_count) {
+        return error_response(400, "invalid_payload".to_string(), "field 'chunk_count' is required".to_string(),);
+    }
+    var chunk_count = 0;
+    match (tess_json::json_pointer_get_int(&body, &p_count)) {
+        case ok(v) => {
+            chunk_count = v;
+        }
+        case err(_) => {
+            return error_response(400, "invalid_payload".to_string(), "field 'chunk_count' must be an integer".to_string(),);
+        }
+    }
+    let max_chunks: Int = validate::MAX_CHUNK_COUNT;
+    if (chunk_count < 1 || chunk_count > max_chunks) {
+        return error_response(400, "invalid_payload".to_string(), format("chunk_count must be in range 1..{}", max_chunks),);
+    }
+    let p_desc = "/description".to_string();
+    var has_desc = false;
+    match (tess_json::json_pointer_exists(&body, &p_desc)) {
+        case ok(v) => {
+            has_desc = v;
+        }
+        case err(e) => {
+            return error_response(400, "invalid_json".to_string(), e.message);
+        }
+    }
+    var description = "";
+    if (has_desc) {
+        match (tess_json::json_pointer_get_string(&body, &p_desc)) {
+            case ok(v) => {
+                description = v;
+            }
+            case err(_) => {
+                return error_response(400, "invalid_payload".to_string(), "field 'description' must be a string".to_string(),);
+            }
+        }
+    }
+    let max_desc: Int = MAX_DESCRIPTION_LEN;
+    if (description.len() > max_desc) {
+        return error_response(400, "invalid_payload".to_string(), format("description must be at most {} bytes", max_desc),);
+    }
+    let seed = tick_now();
+    var session = uploads::UploadSession {
+        id: "",
+        name: "",
+        version: "",
+        description: "",
+        chunk_count: 0,
+    };
+    match (uploads::create_session(cfg.data_dir, seed, name, version, description, chunk_count)) {
+        case ok(v) => {
+            session = v;
+        }
+        case err(e) => {
+            return error_response(500, "internal_error".to_string(), e.message);
+        }
+    }
+    let max_chars: Int = validate::MAX_CHUNK_CHARS;
+    let resp_body = format("{{\"upload_id\":{},\"name\":{},\"version\":{},\"chunk_count\":{},\"max_chunk_chars\":{}}}", quote_text(session.id), quote_text(session.name), quote_text(session.version), session.chunk_count, max_chars,);
+    return json_response(201, resp_body);
+}
+
+fn handle_upload_status(cfg: ServerConfig, upload_id: String) -> HttpResponse {
+    if (!validate::is_valid_upload_id(upload_id)) {
+        return invalid_upload_id_response(upload_id);
+    }
+    var session = uploads::UploadSession {
+        id: "",
+        name: "",
+        version: "",
+        description: "",
+        chunk_count: 0,
+    };
+    match (uploads::load_session(cfg.data_dir, upload_id)) {
+        case ok(v) => {
+            session = v;
+        }
+        case err(e) => {
+            return map_store_error(e);
+        }
+    }
+    let received = uploads::received_chunks(cfg.data_dir, session.id, session.chunk_count);
+    let max_chars: Int = validate::MAX_CHUNK_CHARS;
+    let body = format("{{\"upload_id\":{},\"name\":{},\"version\":{},\"chunk_count\":{},\"received_chunks\":{},\"max_chunk_chars\":{}}}", quote_text(session.id), quote_text(session.name), quote_text(session.version), session.chunk_count, received, max_chars,);
+    return json_response(200, body);
+}
+
+fn handle_upload_chunk(cfg: ServerConfig, upload_id: String, index_text: String, headers: String, body: String,) -> HttpResponse {
+    if (!is_authorized(cfg, headers)) {
+        return unauthorized_response();
+    }
+    if (!validate::is_valid_upload_id(upload_id)) {
+        return invalid_upload_id_response(upload_id);
+    }
+    if (!validate::is_valid_chunk_index(index_text)) {
+        return error_response(400, "invalid_chunk_index".to_string(), format("invalid chunk index: '{}'", index_text),);
+    }
+    var index = 0;
+    match (index_text.parse_int()) {
+        case some(v) => {
+            index = v;
+        }
+        case none => {
+            return error_response(400, "invalid_chunk_index".to_string(), format("invalid chunk index: '{}'", index_text),);
+        }
+    }
+    var session = uploads::UploadSession {
+        id: "",
+        name: "",
+        version: "",
+        description: "",
+        chunk_count: 0,
+    };
+    match (uploads::load_session(cfg.data_dir, upload_id)) {
+        case ok(v) => {
+            session = v;
+        }
+        case err(e) => {
+            return map_store_error(e);
+        }
+    }
+    if (index < 0 || index >= session.chunk_count) {
+        return error_response(400, "invalid_chunk_index".to_string(), format("chunk index {} is out of range 0..{}", index, session.chunk_count - 1),);
+    }
+    var bytes: [UInt8] = [];
+    match (validate::base64_decode_strict(body)) {
+        case ok(v) => {
+            bytes = v;
+        }
+        case err(e) => {
+            return error_response(400, "invalid_base64".to_string(), e.message);
+        }
+    }
+    if (bytes.len() == 0) {
+        return error_response(400, "invalid_payload".to_string(), "chunk payload is empty".to_string(),);
+    }
+    let max_bytes: Int = validate::MAX_CHUNK_BYTES;
+    if (bytes.len() > max_bytes) {
+        return error_response(413, "payload_too_large".to_string(), format("chunk payload exceeds {} decoded bytes", max_bytes),);
+    }
+    match (uploads::write_chunk(cfg.data_dir, upload_id, index, bytes)) {
+        case ok(size) => {
+            let resp_body = format("{{\"upload_id\":{},\"index\":{},\"size\":{}}}", quote_text(upload_id), index, size,);
+            return json_response(200, resp_body);
+        }
+        case err(e) => {
+            return error_response(500, "internal_error".to_string(), e.message);
+        }
+    }
+}
+
+fn handle_complete_upload(cfg: ServerConfig, upload_id: String, headers: String) -> HttpResponse {
+    if (!is_authorized(cfg, headers)) {
+        return unauthorized_response();
+    }
+    if (!validate::is_valid_upload_id(upload_id)) {
+        return invalid_upload_id_response(upload_id);
+    }
+    var session = uploads::UploadSession {
+        id: "",
+        name: "",
+        version: "",
+        description: "",
+        chunk_count: 0,
+    };
+    match (uploads::load_session(cfg.data_dir, upload_id)) {
+        case ok(v) => {
+            session = v;
+        }
+        case err(e) => {
+            return map_store_error(e);
+        }
+    }
+    if (!validate::is_valid_package_name(session.name)) {
+        return invalid_name_response(session.name);
+    }
+    if (!validate::is_valid_version(session.version)) {
+        return invalid_version_response(session.version);
+    }
+    if (store::version_exists(cfg.data_dir, session.name, session.version)) {
+        return error_response(409, "version_exists".to_string(), format("version '{}' of package '{}' already exists", session.version, session.name,),);
+    }
+    var bytes: [UInt8] = [];
+    match (uploads::assemble(cfg.data_dir, session)) {
+        case ok(v) => {
+            bytes = v;
+        }
+        case err(e) => {
+            if (e.message.starts_with("missing chunk")) {
+                return error_response(400, "incomplete_upload".to_string(), format("upload is incomplete: {}", e.message),);
+            }
+            return error_response(500, "internal_error".to_string(), e.message);
+        }
+    }
+    if (bytes.len() == 0) {
+        let cleanup_result = uploads::cleanup_session(cfg.data_dir, upload_id, session.chunk_count);
+        return error_response(400, "invalid_payload".to_string(), "uploaded payload is empty".to_string(),);
+    }
+    let max_bytes: Int = MAX_TLB_BYTES;
+    if (bytes.len() > max_bytes) {
+        let cleanup_result = uploads::cleanup_session(cfg.data_dir, upload_id, session.chunk_count);
+        return error_response(413, "payload_too_large".to_string(), format("tlb payload exceeds {} bytes", max_bytes),);
+    }
+    var crc_value = 0;
+    match (tess_zip::zip_crc32(&bytes)) {
+        case ok(v) => {
+            crc_value = v;
+        }
+        case err(e) => {
+            let cleanup_result = uploads::cleanup_session(cfg.data_dir, upload_id, session.chunk_count);
+            return error_response(500, "internal_error".to_string(), e.message);
+        }
+    }
+    let crc_hex = validate::crc32_hex(crc_value);
+    var info = tlbcheck::TlbInfo {
+        alias: "",
+        target: "",
+        entry: "",
+        abi_version: 0,
+        files_count: 0,
+    };
+    match (tlbcheck::inspect_tlb(cfg.data_dir, bytes)) {
+        case ok(v) => {
+            info = v;
+        }
+        case err(e) => {
+            let cleanup_result = uploads::cleanup_session(cfg.data_dir, upload_id, session.chunk_count);
+            return error_response(400, "invalid_tlb".to_string(), e.message);
+        }
+    }
+    let rec = store::VersionRecord {
+        name: session.name,
+        version: session.version,
+        filename: store::version_filename(session.name, session.version),
+        alias: info.alias,
+        target: info.target,
+        entry: info.entry,
+        abi_version: info.abi_version,
+        size: bytes.len(),
+        crc32: crc_hex,
+        files_count: info.files_count,
+    };
+    match (store::save_version(cfg.data_dir, rec, session.description, bytes)) {
+        case ok(_) => {
+            let cleanup_result = uploads::cleanup_session(cfg.data_dir, upload_id, session.chunk_count);
+            let body_text = version_json(rec, rec.version);
+            return json_response(201, body_text);
+        }
+        case err(e) => {
+            let cleanup_result = uploads::cleanup_session(cfg.data_dir, upload_id, session.chunk_count);
+            return error_response(500, "internal_error".to_string(), e.message);
+        }
+    }
+}
+
+fn handle_abort_upload(cfg: ServerConfig, upload_id: String, headers: String) -> HttpResponse {
+    if (!is_authorized(cfg, headers)) {
+        return unauthorized_response();
+    }
+    if (!validate::is_valid_upload_id(upload_id)) {
+        return invalid_upload_id_response(upload_id);
+    }
+    var session = uploads::UploadSession {
+        id: "",
+        name: "",
+        version: "",
+        description: "",
+        chunk_count: 0,
+    };
+    match (uploads::load_session(cfg.data_dir, upload_id)) {
+        case ok(v) => {
+            session = v;
+        }
+        case err(e) => {
+            return map_store_error(e);
+        }
+    }
+    match (uploads::cleanup_session(cfg.data_dir, upload_id, session.chunk_count)) {
+        case ok(_) => {}
+        case err(e) => {
+            return error_response(500, "internal_error".to_string(), e.message);
+        }
+    }
+    let body = format("{{\"upload_id\":{},\"aborted\":true}}", quote_text(upload_id),);
+    return json_response(200, body);
+}
+
+// ---- 入口 ----
+
+/// 处理一条完整 HTTP 请求报文，返回待写出的响应。
+pub fn handle_request(request: String, cfg: ServerConfig) -> HttpResponse {
+    let method = safe_request_method(request);
+    let path = safe_request_path(request);
+    let query = safe_request_query(request);
+    let headers = safe_request_headers(request);
+    if (method.len() == 0) {
+        return error_response(400, "invalid_request".to_string(), "malformed HTTP request".to_string(),);
+    }
+    var body = "";
+    match (tess_http::request_body(&request)) {
+        case ok(v) => {
+            body = v;
+        }
+        case err(e) => {
+            return error_response(400, "invalid_payload".to_string(), format("invalid request body: {}", e.message),);
+        }
+    }
+    let route = routes::match_route(method, path);
+    match (route) {
+        case Health => {
+            return handle_health(cfg);
+        }
+        case ListPackages => {
+            return handle_list_packages(cfg, query);
+        }
+        case PackageDetail(name) => {
+            return handle_package_detail(cfg, name);
+        }
+        case VersionMeta(name, version) => {
+            return handle_version_meta(cfg, name, version);
+        }
+        case Download(name, version) => {
+            return handle_download(cfg, name, version, query);
+        }
+        case DeleteVersion(name, version) => {
+            return handle_delete_version(cfg, name, version, headers);
+        }
+        case CreateUpload(name, version) => {
+            return handle_create_upload(cfg, name, version, headers, body);
+        }
+        case UploadStatus(upload_id) => {
+            return handle_upload_status(cfg, upload_id);
+        }
+        case UploadChunk(upload_id, index_text) => {
+            return handle_upload_chunk(cfg, upload_id, index_text, headers, body);
+        }
+        case CompleteUpload(upload_id) => {
+            return handle_complete_upload(cfg, upload_id, headers);
+        }
+        case AbortUpload(upload_id) => {
+            return handle_abort_upload(cfg, upload_id, headers);
+        }
+        case NotFound => {
+            return error_response(404, "not_found".to_string(), format("no such endpoint: {} {}", method, path),);
+        }
+        case MethodNotAllowed(allow) => {
+            return error_response_with_header(405, "method_not_allowed".to_string(), format("method {} is not allowed for {}", method, path), "Allow".to_string(), allow,);
+        }
+        case InvalidPath => {
+            return error_response(400, "invalid_path".to_string(), format("invalid request path: '{}'", path),);
+        }
+    }
+}
