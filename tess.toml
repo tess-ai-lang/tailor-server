@@ -6,13 +6,13 @@ version = "0.1.0"
 plugin-mode = "static"
 
 [plugins.tess_http]
-tlb = "libs/tess.http.0.1.0.tlb"
+tlb = "libs/tess.http.0.1.1.tlb"
 
 [plugins.tess_json]
-tlb = "libs/tess.json.0.1.0.tlb"
+tlb = "libs/tess.json.0.1.1.tlb"
 
 [plugins.tess_thread]
 tlb = "libs/tess.thread.0.1.0.tlb"
 
 [plugins.tess_zip]
-tlb = "libs/tess.zip.0.1.0.tlb"
+tlb = "libs/tess.zip.0.1.1.tlb"

@@ -2,7 +2,7 @@
 
 `.tlb`（Tess Library）包集中管理服务端：一个用 Tess 语言编写的 HTTP API 服务，基于 `libs/` 下预构建的 4 个插件库（`tess_http`、`tess_json`、`tess_thread`、`tess_zip`），参考主流依赖管理服务（npm registry / crates.io / NuGet）的核心逻辑，提供 **`.tlb` 包的上传（发布）、查询、下载与删除**能力，并对写操作提供可选的 Bearer Token 鉴权。
 
-Tess 语言工程，宿主平台 Windows x86-64（`tessc 0.6.15.0`，手册 v0.6.7+）。
+Tess 语言工程，宿主平台 Windows x86-64（`tessc 0.6.16.0`，手册 v0.6.7+）。
 
 ## 能力清单
 
@@ -39,7 +39,7 @@ LICENSE
 doc/
   Tess开发手册-v0.6.7.md       语言与工具链手册
   Tess项目规范.md               Tess 项目规范
-libs/                         依赖插件 .tlb（tess.http / tess.json / tess.thread / tess.zip 0.1.0）
+libs/                         依赖插件 .tlb（tess.http 0.1.1 / tess.json 0.1.1 / tess.thread 0.1.0 / tess.zip 0.1.1）
 src/
   main.tess                   入口：CLI 选项（--host / --port / --data-dir / --token）、--help / --version 与配置装配（无子命令，直接启动服务）
   validate.tess               纯逻辑：包名/SemVer 校验与比较、Base64 编解码、百分号解码、上传 ID/分片校验、十六进制格式化
@@ -246,6 +246,6 @@ tessc fmt --check src tests
 
 ## 平台与依赖说明
 
-- 依赖 `libs/` 下 4 个预构建 `.tlb`：`tess.http.0.1.0.tlb`（别名 `tess_http`）、`tess.json.0.1.0.tlb`（`tess_json`）、`tess.thread.0.1.0.tlb`（`tess_thread`）、`tess.zip.0.1.0.tlb`（`tess_zip`），均为 `x86_64-pc-windows-msvc` / `abiVersion 1`；`tess_http` 自包含（静态合并 `tess_net`）。
+- 依赖 `libs/` 下 4 个预构建 `.tlb`：`tess.http.0.1.1.tlb`（别名 `tess_http`）、`tess.json.0.1.1.tlb`（`tess_json`）、`tess.thread.0.1.0.tlb`（`tess_thread`）、`tess.zip.0.1.1.tlb`（`tess_zip`），均为 `x86_64-pc-windows-msvc` / `abiVersion 1`；`tess_http` 自包含（静态合并 `tess_net`）。`libs/` 中保留旧版 `tess.http.0.1.0.tlb` / `tess.json.0.1.0.tlb` / `tess.zip.0.1.0.tlb` 仅作参考，清单不再引用。
 - 宿主清单 `tess.toml` 的 `[plugins.<alias>]` 使用 `tlb = "libs/..."`（相对清单目录，不含 `..`）；源码以 `import plugin::<alias>;` 引入，宿主侧每次插件调用均返回 `Result<T, Error>`。
 - 仅 Windows 宿主可运行当前产物；POSIX 支持需从兄弟仓库（`../http`、`../json`、`../thread`、`../zip`）以 `-Platform posix` 重新构建对应 `.tlb` 后替换 `libs/`。

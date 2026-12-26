@@ -8,9 +8,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **Current state: v0.1.0 implemented** — REST-style `/api/v1` registry with chunked upload, list/search, package/version metadata, raw + Base64 download, version delete, optional Bearer token for writes.
 
-- `doc/Tess开发手册-v0.6.7.md` — Tess language and `tessc` toolchain manual (v0.6.7 manual; installed toolchain is `tessc 0.6.15.0`).
+- `doc/Tess开发手册-v0.6.7.md` — Tess language and `tessc` toolchain manual (v0.6.7 manual; installed toolchain is `tessc 0.6.16.0`).
 - `doc/Tess项目规范.md` — authoritative Tess project specification (layout, layering, naming, `tess.toml`, `build.ps1`, tests, examples, validation loop, language pitfalls, Git rules). Written for L2 plugin library repos and examples; this repo applies its general Tess conventions (the root manifest declares only `[package]`/`[build]`/`[plugins.*]`, no `[lib]`).
-- `libs/tess.http.0.1.0.tlb`, `libs/tess.json.0.1.0.tlb`, `libs/tess.thread.0.1.0.tlb`, `libs/tess.zip.0.1.0.tlb` — prebuilt dependency plugin libraries (aliases `tess_http`, `tess_json`, `tess_thread`, `tess_zip`; target `x86_64-pc-windows-msvc`; abiVersion 1). `tess_http` is self-contained (statically embeds `tess_net`).
+- `libs/tess.http.0.1.1.tlb`, `libs/tess.json.0.1.1.tlb`, `libs/tess.thread.0.1.0.tlb`, `libs/tess.zip.0.1.1.tlb` — prebuilt dependency plugin libraries used by `tess.toml` (aliases `tess_http`, `tess_json`, `tess_thread`, `tess_zip`; target `x86_64-pc-windows-msvc`; abiVersion 1). `tess_http` is self-contained (statically embeds `tess_net`). Old `libs/tess.http.0.1.0.tlb` / `libs/tess.json.0.1.0.tlb` / `libs/tess.zip.0.1.0.tlb` are kept in `libs/` for reference.
 - `.claude/skills/eazy-rag-*` — EAZY.RAG collaboration skills for project **Tailor Server** (project ID 20); do not modify unless a task asks.
 - `.mcp.json` — EAZY.RAG MCP config with auth token; gitignored, never commit.
 
@@ -42,7 +42,7 @@ A host `tess.toml` declares each `.tlb` dependency (path relative to the manifes
 plugin-mode = "static"
 
 [plugins.tess_http]
-tlb = "libs/tess.http.0.1.0.tlb"
+tlb = "libs/tess.http.0.1.1.tlb"
 ```
 
 Host source imports `import plugin::<alias>;` and calls exports as `tess_http::server_listen(...)`. **Every host-side plugin call returns `Result<T, Error>` regardless of the export's declared return type** — this includes `Unit`-returning exports (`server_close_stream`, `zip_buffer_close`) and value exports (`string_to_bytes`, `json_quote`, `zip_crc32`, `request_method`, ...). Use `?` or `match`.
@@ -56,6 +56,8 @@ Host-side capabilities used here (see sibling READMEs for full tables):
 ## Important constraints
 
 ### Performance constraints discovered on tessc 0.6.15 (drive the API shape)
+
+> On tessc 0.6.16 the MIR backend reclaims fresh `String` temporaries (`+`, `format`, `trim`/`to_lower`, `byte_slice`, ...) and plugin 0.1.1 avoids per-char `+` building; the API shape (chunked upload, paged Base64 download) is still kept because `String` `+` remains O(n²) and large responses are costly. See `output/memory-leak-report-0.6.16.md` for re-test data.
 
 - **Tess `String` concatenation (`+`) is O(n²)**; `tess_json::json_quote` / `_escape` and `tess_http::bytes_to_string` / `base64_encode` build strings per-char or per-chunk. Measured: 16 KB concat ≈ 47 ms, 16 KB text `bytes_to_string` ≈ 94 ms (quadratic beyond that); 263 KB Base64 decode ≈ 140 ms, 197 KB `fs::read_text`/`string_to_bytes` ≈ 16–62 ms, `tess_zip` list+read ≈ 125 ms, `build_response` + `string_to_bytes` ≈ 62 ms.
 - **`tess_http::server_read_request` returns a String decoded via `bytes_to_string`** (UTF-8; invalid bytes → U+FFFD, and O(n²)). Therefore: request bodies must stay small (hence **chunked upload**, each chunk body ≤ 16384 Base64 chars ≈ 12 KB raw); raw binary request bodies are not usable.
@@ -84,7 +86,7 @@ Host-side capabilities used here (see sibling READMEs for full tables):
 
 ```bash
 # Toolchain
-tessc --version                     # tessc 0.6.15.0
+tessc --version                     # tessc 0.6.16.0
 
 # Validation loop
 tessc fmt src tests
