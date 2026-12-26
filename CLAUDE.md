@@ -29,7 +29,7 @@ Single-direction layering (no cycles): pure logic ← storage/validation/session
 | `src/uploads.tess` | wrapper (`std::fs`, `tess_json`) | upload sessions under `data/tmp/uploads/<id>/` (`session.json`, `<index>.part`), create/load/write/assemble/cleanup |
 | `src/api.tess` | wrapper (`tess_http`, `tess_json`, `tess_thread`, `tess_zip`) | route dispatch, Bearer auth, JSON responses/errors, health/list/detail/version/download/delete/create-upload/chunk/complete/status/abort handlers |
 | `src/server.tess` | wrapper (`tess_http`) | listen/accept/read-request loop, writes API responses, request logging |
-| `src/main.tess` | entry | CLI (`serve`, `--host`, `--port`, `--data-dir`, `--token`, `--version`, `--help`), env `TAILOR_TOKEN`, startup |
+| `src/main.tess` | entry | CLI options (`--host`, `--port`, `--data-dir`, `--token`; no subcommand — running with no args starts the server), `--version`, `--help`, env `TAILOR_TOKEN`, startup |
 
 Data dir default `data/` (runtime-created; the repo root `data/` dir is not gitignored — use `--data-dir output/...` for local runs or clean up). Temp upload/encode files live under `<data_dir>/tmp/`.
 
@@ -92,13 +92,13 @@ tessc check --diagnostics=json src/ tests
 tessc test --format=json tests/tailor_logic_test.tess
 powershell -File build.ps1          # -> dist/tailor_server.exe (slow static build)
 tessc run tests/tailor_plugin_smoke.tess   # in-process TCP loopback smoke, run from repo root
-dist/tailor_server.exe serve --port 8080 --data-dir output/demo-data
+dist/tailor_server.exe --port 8080 --data-dir output/demo-data
 tessc fmt --check src tests
 ```
 
 - `tessc test` only runs `test` blocks in the files passed; imported modules' tests don't run.
 - `tessc run` / `tessc test` are host-target only; `tessc build --plugin-mode=static` from the repo root uses the root `tess.toml`.
-- End-to-end acceptance of the built binary uses `dist/tailor_server.exe serve ...` plus curl/Python (see `README.md` "分片上传流程与示例" and download curl commands).
+- End-to-end acceptance of the built binary uses `dist/tailor_server.exe [options]` (no subcommand) plus curl/Python (see `README.md` "分片上传流程与示例" and download curl commands).
 - POSIX builds require POSIX-target `.tlb`s in `libs/` (rebuild from sibling repos with `build.ps1 -Platform posix`); `build.ps1 -Platform posix` validates targets.
 
 ## API quick reference

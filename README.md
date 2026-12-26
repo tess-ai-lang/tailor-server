@@ -41,7 +41,7 @@ doc/
   Tess项目规范.md               Tess 项目规范
 libs/                         依赖插件 .tlb（tess.http / tess.json / tess.thread / tess.zip 0.1.0）
 src/
-  main.tess                   入口：CLI（serve / --help / --version）与配置装配
+  main.tess                   入口：CLI 选项（--host / --port / --data-dir / --token）、--help / --version 与配置装配（无子命令，直接启动服务）
   validate.tess               纯逻辑：包名/SemVer 校验与比较、Base64 编解码、百分号解码、上传 ID/分片校验、十六进制格式化
   routes.tess                 纯逻辑：方法 + 路径 → Route 枚举与 405 Allow
   store.tess                  存储层：包索引/包元数据 JSON、版本文件读写、目录创建、删除清理（std::fs + tess_json）
@@ -83,13 +83,13 @@ powershell -File build.ps1 -Platform posix
 
 ```powershell
 # 启动服务（默认 127.0.0.1:8080，数据目录 data，写操作不鉴权）
-dist\tailor_server.exe serve
+dist\tailor_server.exe
 
 # 自定义监听地址、端口、数据目录与写操作 Token
-dist\tailor_server.exe serve --host 0.0.0.0 --port 8080 --data-dir data --token secret
+dist\tailor_server.exe --host 0.0.0.0 --port 8080 --data-dir data --token secret
 
 # Token 也可来自环境变量 TAILOR_TOKEN（--token 优先）；未配置时不鉴权
-$env:TAILOR_TOKEN = "secret"; dist\tailor_server.exe serve
+$env:TAILOR_TOKEN = "secret"; dist\tailor_server.exe
 ```
 
 | 参数 | 默认值 | 说明 |
@@ -242,7 +242,7 @@ tessc fmt --check src tests
 
 - `tests/tailor_logic_test.tess`：纯逻辑单元测试（包名/SemVer 校验与比较、排序与 latest、Base64 编解码与填充校验、百分号解码、CRC 格式化、路由表、上传 ID/分片序号校验）。
 - `tests/tailor_plugin_smoke.tess`：在进程内用 `tess_http` 建立真实 TCP 回环，覆盖健康检查、分片上传/状态/中止/缺片重试、查询与搜索、Base64 与原始下载（状态与响应头）、鉴权 401、各类 400/404/405/409 错误、删除与包清理。
-- 端到端验收：启动 `dist/tailor_server.exe serve --port 8080 --data-dir output/demo-data` 后，按上文「分片上传流程与示例」的 Python 脚本与 curl 命令对构建产物执行发布、查询、下载与删除验证。
+- 端到端验收：启动 `dist/tailor_server.exe --port 8080 --data-dir output/demo-data` 后，按上文「分片上传流程与示例」的 Python 脚本与 curl 命令对构建产物执行发布、查询、下载与删除验证。
 
 ## 平台与依赖说明
 
