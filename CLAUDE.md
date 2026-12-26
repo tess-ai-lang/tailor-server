@@ -72,12 +72,12 @@ Host-side capabilities used here (see sibling READMEs for full tables):
 - **Cross-module consts / MIR limits**: avoid binary ops/formatting directly on `pub const` from another module and on const-initialized `var`s — bind to a typed local first (`let x: Int = validate::MAX_CHUNK_COUNT;`, `var host: String = DEFAULT_HOST;`) to avoid MIR `E4008` "cannot determine the MIR type"/"not a first-class MIR value"; no const arrays indexed at runtime; `String::is_empty` may be unsupported (use `len() == 0`); index assignment through `&var [T]` params fails (`E4008`); `&var self` can't forward to helpers expecting `&var Struct`.
 - **`extern fn` boundary** (only inside `unsafe { ... }`; params only `Int`/`Float64`; return `Int`/`Float64`/`Unit`; `extern "lib"` bare library name `E9009`). This repo uses no `extern`.
 - **Plugin call results on host** are always `Result<T, Error>` (see above).
-- **Toolchain loop**: exit codes `0` success, `1` compile/test failure, `2` args/IO/toolchain error. `tessc check` fails with `E9007` when a manifest references a missing `.tlb` (examples/libs must be staged by `examples/build.ps1` before checking from `examples/`). `tessc build`/`run` accept one file; `check`/`test`/`fmt`/`doc` accept files or dirs. Format with `tessc fmt` (its output is the only canonical format).
+- **Toolchain loop**: exit codes `0` success, `1` compile/test failure, `2` args/IO/toolchain error. `tessc check` fails with `E9007` when a manifest references a missing `.tlb` (the root `tess.toml` references `libs/*.tlb`, which are checked in). `tessc build`/`run` accept one file; `check`/`test`/`fmt`/`doc` accept files or dirs. Format with `tessc fmt` (its output is the only canonical format).
 - **Static plugin build is slow**: `tessc build --plugin-mode=static` compiles all 4 plugins in one process (several minutes, multi-GB RAM); use generous timeouts/background runs when rebuilding.
 
 ### Git rules
 
-- Do not create branches unless explicitly asked; commit only when asked; self-check `git status --short --untracked-files=all` before commit; never commit `.mcp.json`, `.claude/settings.*.json`, `.vs/`, `dist/`, `output/`, `*.exe`, `examples/*.tlb`, `examples/libs/*.tlb` (already in `.gitignore`). Keep `.gitignore`'s `deploy/debain/packages` spelling as-is. Commit messages: clear English imperative title + `Co-Authored-By: Claude Code <noreply@anthropic.com>`.
+- Do not create branches unless explicitly asked; commit only when asked; self-check `git status --short --untracked-files=all` before commit; never commit `.mcp.json`, `.claude/settings.*.json`, `.vs/`, `dist/`, `output/`, `*.exe` (already in `.gitignore`). Keep `.gitignore`'s `deploy/debain/packages` spelling as-is. Commit messages: clear English imperative title + `Co-Authored-By: Claude Code <noreply@anthropic.com>`.
 - **Docs**: do not modify or delete `doc/Tess开发手册-v0.6.7.md`; keep `README.md`, `CLAUDE.md` and `doc/Tess项目规范.md` consistent when conventions change.
 
 ## Commands
@@ -87,20 +87,18 @@ Host-side capabilities used here (see sibling READMEs for full tables):
 tessc --version                     # tessc 0.6.15.0
 
 # Validation loop
-tessc fmt src tests examples/src
+tessc fmt src tests
 tessc check --diagnostics=json src/ tests
 tessc test --format=json tests/tailor_logic_test.tess
 powershell -File build.ps1          # -> dist/tailor_server.exe (slow static build)
 tessc run tests/tailor_plugin_smoke.tess   # in-process TCP loopback smoke, run from repo root
-powershell -File examples/build.ps1 # stages examples/libs from repo libs/, builds examples exe
 dist/tailor_server.exe serve --port 8080 --data-dir output/demo-data
-examples/dist/tailor_server_examples.exe demo http://127.0.0.1:8080
-tessc fmt --check src tests examples/src
+tessc fmt --check src tests
 ```
 
 - `tessc test` only runs `test` blocks in the files passed; imported modules' tests don't run.
 - `tessc run` / `tessc test` are host-target only; `tessc build --plugin-mode=static` from the repo root uses the root `tess.toml`.
-- `examples` is an independent manifest; run `tessc check src/main.tess` from `examples/` after its `libs/` are staged.
+- End-to-end acceptance of the built binary uses `dist/tailor_server.exe serve ...` plus curl/Python (see `README.md` "分片上传流程与示例" and download curl commands).
 - POSIX builds require POSIX-target `.tlb`s in `libs/` (rebuild from sibling repos with `build.ps1 -Platform posix`); `build.ps1 -Platform posix` validates targets.
 
 ## API quick reference
@@ -115,7 +113,7 @@ tessc fmt --check src tests examples/src
 ## Layout and conventions
 
 - `doc/` holds the language manual and project specification; `libs/` holds external dependency `.tlb` files.
-- Ignored artifact dirs (per `.gitignore`): `dist/`, `output/`, `examples/dist/`, `examples/libs/`, `compiler/target/`, `compiler-tess/build/`, `runtime/prebuilt/`, `deploy/{debain,win64}/packages`, `*.exe`.
+- Ignored artifact dirs (per `.gitignore`): `dist/`, `output/`, `compiler/target/`, `compiler-tess/build/`, `runtime/prebuilt/`, `deploy/{debain,win64}/packages`, `*.exe`.
 - Naming: types/enum variants `PascalCase`; functions/variables/fields `snake_case`; constants `UPPER_SNAKE_CASE`.
 - Error message convention in store/upload/tlbcheck layers: `{kind}: {detail}` (e.g. `not found: package 'x'`); API maps these to HTTP status/codes.
 - EAZY.RAG project **Tailor Server** is project ID 20.

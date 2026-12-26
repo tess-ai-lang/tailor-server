@@ -19,7 +19,7 @@ Tess 语言工程，宿主平台 Windows x86-64（`tessc 0.6.15.0`，手册 v0.6
 
 - **仅 HTTP/1.1 明文**：`tess_http` 不支持 TLS；生产环境请置于反向代理（HTTPS）之后。服务为单线程同步模型，逐请求串行处理。
 - **请求体大小限制（重要）**：`tess_http` 的 `server_read_request` 把整条请求按 UTF-8 逐字符解码为字符串（`bytes_to_string` 为 O(n²) 实现），较大请求体耗时与内存急剧增长。因此**发布必须走分片上传**：每片请求体为 Base64 文本，最多 `16384` 个字符（解码后最多 `12288` 字节）；单个包（合并后）上限 16 MiB，分片数上限 4096。
-- **下载原始字节**：服务端响应可逐字节写出原始 `.tlb`（已实测通过）；但 `tess_http` 客户端读取响应时同样按 UTF-8 解码，且 `tess_json` 解析大 JSON 文档为二次复杂度，**Tess 客户端请使用 `?encoding=base64&limit=12288` 分页下载**（每页 Base64 ≤ 16384 字符；示例工程即如此）。原始下载响应在服务端经 `build_response` 拼接，属于 O(n) 开销，适用于 curl/Python 等通用客户端；`encoding=base64` 不分页的整包响应适合小包或非 Tess 客户端。
+- **下载原始字节**：服务端响应可逐字节写出原始 `.tlb`（已实测通过）；但 `tess_http` 客户端读取响应时同样按 UTF-8 解码，且 `tess_json` 解析大 JSON 文档为二次复杂度，**Tess 客户端请使用 `?encoding=base64&limit=12288` 分页下载**（每页 Base64 ≤ 16384 字符）。原始下载响应在服务端经 `build_response` 拼接，属于 O(n) 开销，适用于 curl/Python 等通用客户端；`encoding=base64` 不分页的整包响应适合小包或非 Tess 客户端。
 - **Base64 下载响应的构造**：受 Tess 字符串拼接 O(n²) 限制，服务端先线性编码为字节数组，再经 `data_dir/tmp/encode.tmp` 临时文件转为字符串（用完即删）。单线程模型下临时文件不冲突；请勿并发运行多个同 `data_dir` 的服务实例。
 - **临时数据**：上传会话存放在 `data_dir/tmp/uploads/`；正常完成或被 `DELETE` 中止时会清理。若客户端中途放弃，需要手动清理 `data_dir/tmp/` 下残留会话。
 - **无时间戳**：运行时未提供墙钟时间接口（`tess_thread::thread_tick_ms` 为单调毫秒），元数据不包含 `created_at` 等字段；`/health` 的 `uptime_ms` 为进程启动以来的单调毫秒。
@@ -52,13 +52,6 @@ src/
 tests/
   tailor_logic_test.tess      纯逻辑层单元测试（tessc test，直接导入 src/validate.tess 与 src/routes.tess）
   tailor_plugin_smoke.tess    插件冒烟 + 同进程 TCP 回环端到端（tessc run，覆盖全部端点与错误路径）
-examples/
-  tess.toml                   独立示例项目清单（tess_http / tess_json / tess_thread）
-  build.ps1                   示例构建脚本（自动从仓库 libs/ 复制依赖 .tlb 到 examples/libs/）
-  README.md                   示例运行说明
-  src/main.tess               客户端示例宿主（health / list / query / publish / download / delete / demo）
-  libs/                       示例依赖 .tlb 副本（不纳入 Git）
-  dist/                       示例可执行产物（不纳入 Git）
 dist/                         根构建产物（不纳入 Git）
 output/                       临时校验输出（不纳入 Git）
 data/                         默认包存储目录（运行时创建；请加入本地忽略或通过 --data-dir 指定）
@@ -236,24 +229,20 @@ curl -sS -X DELETE -H "Authorization: Bearer secret" \
   http://127.0.0.1:8080/api/v1/packages/tess.thread/versions/0.1.0
 ```
 
-## 测试与示例
+## 测试
 
 ```bash
-tessc fmt src tests examples/src
+tessc fmt src tests
 tessc check --diagnostics=json src/ tests
 tessc test --format=json tests/tailor_logic_test.tess
 powershell -File build.ps1
 tessc run tests/tailor_plugin_smoke.tess
-powershell -File examples/build.ps1
-# 启动服务后运行示例
-dist/tailor_server.exe serve --port 8080 --data-dir output/demo-data
-examples/dist/tailor_server_examples.exe demo http://127.0.0.1:8080
-tessc fmt --check src tests examples/src
+tessc fmt --check src tests
 ```
 
 - `tests/tailor_logic_test.tess`：纯逻辑单元测试（包名/SemVer 校验与比较、排序与 latest、Base64 编解码与填充校验、百分号解码、CRC 格式化、路由表、上传 ID/分片序号校验）。
 - `tests/tailor_plugin_smoke.tess`：在进程内用 `tess_http` 建立真实 TCP 回环，覆盖健康检查、分片上传/状态/中止/缺片重试、查询与搜索、Base64 与原始下载（状态与响应头）、鉴权 401、各类 400/404/405/409 错误、删除与包清理。
-- `examples/`：独立客户端示例工程，`demo` 完成「健康检查 → 发布（分片上传）→ 查询 → 下载并逐字节比对 → 删除 → 确认 404」自检，输出 `tailor_server: ok`。详见 `examples/README.md`。
+- 端到端验收：启动 `dist/tailor_server.exe serve --port 8080 --data-dir output/demo-data` 后，按上文「分片上传流程与示例」的 Python 脚本与 curl 命令对构建产物执行发布、查询、下载与删除验证。
 
 ## 平台与依赖说明
 
