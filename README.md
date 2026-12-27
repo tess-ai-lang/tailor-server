@@ -26,7 +26,7 @@ Tess 语言工程，宿主平台 Windows x86-64（`tessc 0.6.20.0`，手册 v0.6
 - **无时间戳**：运行时未提供墙钟时间接口（`tess_thread::thread_tick_ms` 为单调毫秒），元数据不包含 `created_at` 等字段；`/health` 的 `uptime_ms` 为进程启动以来的单调毫秒。
 - **版本内容不做深度 ABI 校验**：仅校验 `.tlb` 归档结构与 `tlb.json` 必需字段，不校验 `plugin.mb` 与 `.tessabi.json` 的内容或哈希一致性。
 - **`std::fs` 限制**：无递归建目录（`store::ensure_dir` 逐级 `mkdir`），无 `list_dir`（包索引使用 `data/packages/index.json` 维护，避免 Windows 单上下文枚举问题）；`fs::remove` 只能删除文件或空目录，删除流程按"文件 → 空目录"顺序清理。
-- **平台**：当前 `libs/*.tlb` 均为 `x86_64-pc-windows-msvc` 目标，仅支持 Windows 宿主构建与运行；POSIX 构建需先从兄弟仓库产出 POSIX 目标 `.tlb` 并替换 `libs/`（`build.ps1 -Platform posix` 会校验目标）。
+- **平台**：当前 `libs/*.tlb` 均为 `x86_64-pc-windows-msvc` 目标，插件管线（`build.ps1` 与兼容 API）仅支持 Windows 宿主构建与运行；Linux 部署走不依赖插件的原生路径，由 `deploy/docker/build.ps1` 在临时暂存目录中用 `tessc build --target x86_64-unknown-linux-gnu` 交叉编译出 ELF 可执行文件（`native_net_posix.tess` / `native_fs_posix.tess` 通过 libc `extern` 提供 POSIX 网络与文件实现），详见下文「Docker 部署（Linux 交叉编译）」。
 
 ## 目录结构
 
@@ -59,6 +59,14 @@ src/
   native_zip.tess             原生 ZIP 中央目录定位与条目读取（STORED / DEFLATE 固定与动态 Huffman）及 CRC 校验
   native_api.tess             原生 API：ctx 常驻缓冲、路由匹配与全部端点实现（健康检查/查询/下载/删除/分片上传/错误与鉴权）
   server.tess                 传输层：serve 走 native_net 接受循环，请求读取后统一交 native_api::handle 并直接发送原生响应；兼容包装 read_request_text/write_response 保留
+  native_net_posix.tess       原生传输（Linux POSIX 实现）：libc socket/accept/recv/send/close/setsockopt、calloc/free、clock_gettime、usleep；接口与 native_net.tess 一致
+  native_fs_posix.tess        原生文件系统（Linux POSIX 实现）：libc open/read/write/lseek/stat/mkdir/rmdir/unlink/close；接口与 native_fs.tess 一致
+  server_posix.tess           无插件服务循环（Linux 交叉编译版，语义同 server.tess 的 serve）
+  main_posix.tess             无插件入口（Linux 交叉编译版，CLI 与 native_fs 建目录逻辑）
+deploy/
+  docker/
+    build.ps1                 交叉编译 Linux 二进制并生成 output/{tailor_server,Dockerfile,build.sh}
+    output/                   部署输出（不纳入 Git；复制到 Linux 服务器后执行 sh build.sh）
 tests/
   tailor_logic_test.tess      纯逻辑层单元测试（tessc test，直接导入 src/validate.tess 与 src/routes.tess）
   tailor_plugin_smoke.tess    同进程 TCP 回环端到端冒烟（tessc run，经 native_api 覆盖全部端点与错误路径）
@@ -88,6 +96,26 @@ powershell -File build.ps1 -Platform posix
 - 脚本逐步回显 `> 命令`，任一步失败立即终止；产物：`dist/tailor_server.exe`（POSIX 为 `dist/tailor_server`）。
 - 静态插件模式会把 4 个 `.tlb` 的源码编入单个可执行文件；首次编译耗时较长（数分钟），产物约 1.8 MB。
 - 也可直接运行 `tessc build --plugin-mode=static -o dist/tailor_server.exe src/main.tess`（仓库根目录）。
+
+### Docker 部署（Linux 交叉编译）
+
+```powershell
+# 在仓库根目录生成 deploy/docker/output/{tailor_server,Dockerfile,build.sh}
+powershell -File deploy/docker/build.ps1
+```
+
+```sh
+# 把 deploy/docker/output/ 整个目录复制到 Linux 服务器后执行
+sh build.sh            # docker build -t tailor-server:0.1.0 -t tailor-server:latest .
+docker run -d --name tailor-server -p 8080:8080 -v tailor-data:/data tailor-server:latest
+# 可选：启用写操作鉴权
+docker run -d --name tailor-server -p 8080:8080 -v tailor-data:/data -e TAILOR_TOKEN=secret tailor-server:latest
+```
+
+- 脚本先复制 `src/*.tess` 到系统临时目录，用 `native_net_posix.tess` / `native_fs_posix.tess` 覆盖为 Linux 后端，写入无 `[plugins.*]` 的清单，再 `tessc build-runtime --target x86_64-unknown-linux-gnu` 生成 Linux 运行时归档并 `tessc build --target x86_64-unknown-linux-gnu -o tailor_server src/main_posix.tess`；暂存目录在 `finally` 中清理，任一步失败即终止。
+- 产物 `tailor_server` 为 Linux x86-64 ELF（动态链接 `libc.so.6`，约 0.9 MB）；`Dockerfile` 基于 `debian:bookworm-slim`，以非 root 用户 `tailor`（uid 1000）运行，默认 `--host 0.0.0.0 --port 8080 --data-dir /data`，声明 `VOLUME ["/data"]` 与 `EXPOSE 8080`。
+- `build.sh` 为 LF 换行的 POSIX sh 脚本，支持 `IMAGE_NAME` / `IMAGE_TAG` 环境变量覆盖镜像名与标签（默认 `tailor-server` / 清单版本 `0.1.0`）。使用宿主机目录绑定挂载 `/data` 时需保证该目录对容器内 uid 1000 可写。
+- 交叉编译依赖本机 `tessc`（含 `build-runtime --target x86_64-unknown-linux-gnu`）与 `tess-link`，无需 Linux 环境；首次在 Windows 上运行需能写出临时目录。
 
 ## 运行
 

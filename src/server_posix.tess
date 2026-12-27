@@ -1,0 +1,160 @@
+// Tailor Server 服务端传输层（Linux POSIX 实现，无插件依赖）。
+// 与 server.tess 的 serve 循环语义一致：复用启动时一次性分配的请求缓冲，
+// 经 native_net.tess（POSIX 实现）收发，全部路由交给 native_api::handle。
+// Linux 交叉编译入口 main_posix.tess 导入本模块；Windows 构建不使用本文件。
+
+import "native_net.tess" as native_net;
+import "native_http.tess" as native_http;
+import "native_api.tess" as native_api;
+
+const IO_TIMEOUT_MS: Int = 30000;
+const READ_BUFFER_CAP: Int = 65536;
+
+/// 服务配置（与 api::ServerConfig 字段一致）。
+pub struct Config {
+    pub host: String,
+    pub port: Int,
+    pub data_dir: String,
+    pub token: String,
+    pub started_tick_ms: Int,
+}
+
+fn load_byte(ptr: Int, off: Int) -> Int {
+    var value = 0;
+    unsafe {
+        value = load_u8(ptr + off);
+    };
+    return value;
+}
+
+fn load_i64_at(ptr: Int, off: Int) -> Int {
+    var value = 0;
+    unsafe {
+        value = load_i64(ptr + off);
+    };
+    return value;
+}
+
+/// 将原生缓冲中的 ASCII 文本解码为日志字符串（非 ASCII 字节替换为 '?'）。
+fn log_text(buffer: Int, length: Int) -> String {
+    var out = "";
+    var i = 0;
+    while (i < length) {
+        let b = load_byte(buffer, i);
+        if (b >= 32 && b < 127) {
+            out = out + format("{}", b as Char);
+        } else {
+            out = out + "?";
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn handle_client(client: Int, ctx: Int, req_buf: Int, req_cap: Int, table: Int, info: Int) -> Unit {
+    native_net::set_client_timeout(client, IO_TIMEOUT_MS, IO_TIMEOUT_MS);
+    var used = 0;
+    var complete = false;
+    var overflow = false;
+    var read_error = false;
+    while (!complete && !overflow && !read_error) {
+        if (used >= req_cap) {
+            overflow = true;
+        } else {
+            let n = native_net::recv_into(client, req_buf + used, req_cap - used);
+            if (n <= 0) {
+                read_error = true;
+            } else {
+                used += n;
+                if (native_http::request_complete(req_buf, used, table)) {
+                    complete = true;
+                }
+            }
+        }
+    }
+    if (overflow) {
+        native_api::respond_simple_error(ctx, 400, "invalid_request", "request exceeds buffer capacity");
+        native_net::send_all(client, native_api::response_data(ctx), native_api::response_len(ctx));
+    } else if (read_error) {
+        if (used > 0) {
+            native_api::respond_simple_error(ctx, 400, "invalid_request", "connection closed before request received");
+            native_net::send_all(client, native_api::response_data(ctx), native_api::response_len(ctx));
+        }
+    } else {
+        let status = native_api::handle(ctx, req_buf, used, info);
+        let mstart = load_i64_at(info, 0);
+        let mlen = load_i64_at(info, 8);
+        let pstart = load_i64_at(info, 16);
+        let plen = load_i64_at(info, 24);
+        let method_text = log_text(req_buf + mstart, mlen);
+        let path_text = log_text(req_buf + pstart, plen);
+        print(format("{} {} -> {}\n", method_text, path_text, status));
+        native_net::send_all(client, native_api::response_data(ctx), native_api::response_len(ctx));
+    }
+    native_net::close_socket(client);
+    return;
+}
+
+/// 启动同步 HTTP 服务循环（阻塞直到监听失败）。
+pub fn serve(cfg: Config) -> Result<Unit, Error> {
+    let host = cfg.host;
+    let port = cfg.port;
+    let startup = native_net::net_startup();
+    if (startup != 0) {
+        return err(Error::new(format("socket startup failed (code {})", startup)));
+    }
+    var listener = 0 - 1;
+    match (native_net::open_listener(host, port)) {
+        case ok(v) => {
+            listener = v;
+        }
+        case err(e) => {
+            native_net::net_cleanup();
+            return err(e);
+        }
+    }
+    let actual_port = native_net::listener_local_port(listener);
+    print(format("tailor-server listening on http://{}:{}\n", host, actual_port));
+    print(format("data dir: {}\n", cfg.data_dir));
+    if (cfg.token.len() > 0) {
+        print("write authentication: bearer token enabled\n");
+    } else {
+        print("write authentication: disabled (set TAILOR_TOKEN or --token to enable)\n");
+    }
+    let ctx = native_api::ctx_create(cfg.data_dir, cfg.token, cfg.started_tick_ms);
+    if (ctx == 0) {
+        native_net::close_socket(listener);
+        native_net::net_cleanup();
+        return err(Error::new("out of memory: failed to allocate native api context"));
+    }
+    let req_cap: Int = READ_BUFFER_CAP;
+    let table_bytes: Int = native_http::ROUTE_TABLE_BYTES;
+    let req_buf = native_net::native_alloc(req_cap);
+    let table = native_net::native_alloc(table_bytes);
+    let info = native_net::native_alloc(32);
+    if (req_buf == 0 || table == 0 || info == 0) {
+        native_api::ctx_free(ctx);
+        native_net::native_free(req_buf);
+        native_net::native_free(table);
+        native_net::native_free(info);
+        native_net::close_socket(listener);
+        native_net::net_cleanup();
+        return err(Error::new("out of memory: failed to allocate native buffers"));
+    }
+    native_http::init_route_table(table);
+    while (true) {
+        let client = native_net::accept_client(listener);
+        if (client < 0) {
+            native_net::sleep_ms(10);
+        } else {
+            handle_client(client, ctx, req_buf, req_cap, table, info);
+        }
+    }
+    native_api::ctx_free(ctx);
+    native_net::native_free(req_buf);
+    native_net::native_free(table);
+    native_net::native_free(info);
+    native_net::close_socket(listener);
+    native_net::net_cleanup();
+    return ok(());
+}

@@ -1,0 +1,386 @@
+// Tailor Server 原生传输层（Linux POSIX 实现）：直接调用 libc 套接字/内存/时钟接口，
+// 不经过插件导出桥接、不在热路径分配任何 Tess 堆对象。
+// 与 native_net.tess 公开接口一致；Linux 交叉编译时由 deploy/docker/build.ps1
+// 在临时暂存目录中替换 native_net.tess 使用。
+
+import std::string;
+
+extern fn socket(domain: Int, stype: Int, protocol: Int) -> Int;
+extern fn bind(sockfd: Int, addr: Int, addrlen: Int) -> Int;
+extern fn listen(sockfd: Int, backlog: Int) -> Int;
+extern fn accept(sockfd: Int, addr: Int, addrlen: Int) -> Int;
+extern fn recv(sockfd: Int, buf: Int, len: Int, flags: Int) -> Int;
+extern fn send(sockfd: Int, buf: Int, len: Int, flags: Int) -> Int;
+extern fn close(fd: Int) -> Int;
+extern fn setsockopt(sockfd: Int, level: Int, optname: Int, optval: Int, optlen: Int) -> Int;
+extern fn getsockname(sockfd: Int, addr: Int, addrlen: Int) -> Int;
+extern fn calloc(count: Int, size: Int) -> Int;
+extern fn free(ptr: Int) -> Unit;
+extern fn usleep(usec: Int) -> Int;
+extern fn clock_gettime(clk_id: Int, tp: Int) -> Int;
+extern fn __errno_location() -> Int;
+
+const AF_INET: Int = 2;
+const SOCK_STREAM: Int = 1;
+const PROTO_TCP: Int = 6;
+const SOL_SOCKET: Int = 1;
+const SO_REUSEADDR: Int = 2;
+const SO_RCVTIMEO: Int = 20;
+const SO_SNDTIMEO: Int = 21;
+const MSG_NOSIGNAL: Int = 0x4000;
+const CLOCK_MONOTONIC: Int = 1;
+const LISTEN_BACKLOG: Int = 128;
+const ERRNO_EINTR: Int = 4;
+
+fn put_byte(ptr: Int, off: Int, value: Int) -> Unit {
+    unsafe {
+        store_u8(ptr + off, value);
+    };
+    return;
+}
+
+fn get_byte(ptr: Int, off: Int) -> Int {
+    var value = 0;
+    unsafe {
+        value = load_u8(ptr + off);
+    };
+    return value;
+}
+
+fn put_i64(ptr: Int, off: Int, value: Int) -> Unit {
+    unsafe {
+        store_i64(ptr + off, value);
+    };
+    return;
+}
+
+fn get_i64(ptr: Int, off: Int) -> Int {
+    var value = 0;
+    unsafe {
+        value = load_i64(ptr + off);
+    };
+    return value;
+}
+
+fn errno_value() -> Int {
+    var ptr = 0;
+    unsafe {
+        ptr = __errno_location();
+    };
+    if (ptr == 0) {
+        return 0;
+    }
+    var value = 0;
+    unsafe {
+        value = load_i64(ptr);
+    };
+    return value & 0xFFFFFFFF;
+}
+
+/// 原生堆分配（零初始化），失败返回 0。
+pub fn native_alloc(size: Int) -> Int {
+    var ptr = 0;
+    if (size > 0) {
+        unsafe {
+            ptr = calloc(1, size);
+        };
+    }
+    return ptr;
+}
+
+/// 释放 `native_alloc` 分配的块。
+pub fn native_free(ptr: Int) -> Unit {
+    if (ptr == 0) {
+        return;
+    }
+    unsafe {
+        free(ptr);
+    };
+    return;
+}
+
+/// POSIX 套接字无需初始化，固定返回 0。
+pub fn net_startup() -> Int {
+    return 0;
+}
+
+/// POSIX 套接字无需清理。
+pub fn net_cleanup() -> Unit {
+    return;
+}
+
+/// 将点分十进制 IPv4 文本解析为 4 个字节（写入调用方提供的 4 字节原生缓冲）。
+/// 仅接受数字与 '.'；`localhost` 映射为 127.0.0.1。返回 true 表示成功。
+fn parse_ipv4(host: &String, octets: Int) -> Bool {
+    let text = host.to_string();
+    let n = text.len();
+    if (n == 0) {
+        return false;
+    }
+    if (n == 9) {
+        let a = string::byte_at(text, 0);
+        let b = string::byte_at(text, 1);
+        let c = string::byte_at(text, 2);
+        let d = string::byte_at(text, 3);
+        let e = string::byte_at(text, 4);
+        let f = string::byte_at(text, 5);
+        let g = string::byte_at(text, 6);
+        let h = string::byte_at(text, 7);
+        let i = string::byte_at(text, 8);
+        if (a == 108 && b == 111 && c == 99 && d == 97 && e == 108 && f == 104 && g == 111 && h == 115 && i == 116) {
+            put_byte(octets, 0, 127);
+            put_byte(octets, 1, 0);
+            put_byte(octets, 2, 0);
+            put_byte(octets, 3, 1);
+            return true;
+        }
+    }
+    var index = 0;
+    var part = 0;
+    var value = 0;
+    var digits = 0;
+    while (index < n) {
+        let ch = string::byte_at(text, index);
+        if (ch == 46) {
+            if (digits == 0 || value > 255 || part >= 4) {
+                return false;
+            }
+            put_byte(octets, part, value);
+            part += 1;
+            value = 0;
+            digits = 0;
+        } else if (ch >= 48 && ch <= 57) {
+            value = value * 10 + (ch - 48);
+            digits += 1;
+            if (value > 255 || digits > 3) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        index += 1;
+    }
+    if (digits == 0 || value > 255 || part != 3) {
+        return false;
+    }
+    put_byte(octets, part, value);
+    return true;
+}
+
+/// 创建监听套接字并开始监听，返回套接字句柄（失败返回 -1）。
+pub fn open_listener(host: String, port: Int) -> Result<Int, Error> {
+    if (port < 0 || port > 65535) {
+        return err(Error::new("invalid port"));
+    }
+    let octets = native_alloc(4);
+    let addr = native_alloc(16);
+    let opt = native_alloc(4);
+    if (octets == 0 || addr == 0 || opt == 0) {
+        native_free(octets);
+        native_free(addr);
+        native_free(opt);
+        return err(Error::new("out of memory: failed to allocate socket buffers"));
+    }
+    let parsed = parse_ipv4(&host, octets);
+    if (!parsed) {
+        native_free(octets);
+        native_free(addr);
+        native_free(opt);
+        return err(Error::new(format("invalid listen host (IPv4 or localhost required): {}", host)));
+    }
+    var sock = 0 - 1;
+    unsafe {
+        sock = socket(AF_INET, SOCK_STREAM, PROTO_TCP);
+    };
+    if (sock < 0) {
+        let code = errno_value();
+        native_free(octets);
+        native_free(addr);
+        native_free(opt);
+        return err(Error::new(format("socket failed (errno={})", code)));
+    }
+    put_byte(opt, 0, 1);
+    put_byte(opt, 1, 0);
+    put_byte(opt, 2, 0);
+    put_byte(opt, 3, 0);
+    var rc = 0;
+    unsafe {
+        rc = setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, opt, 4);
+    };
+    // sockaddr_in（Linux x86-64）：2 字节小端地址族 + 2 字节网络序端口 + 4 字节 IPv4 + 8 字节零。
+    put_byte(addr, 0, 2);
+    put_byte(addr, 1, 0);
+    put_byte(addr, 2, (port / 256) % 256);
+    put_byte(addr, 3, port % 256);
+    put_byte(addr, 4, get_byte(octets, 0));
+    put_byte(addr, 5, get_byte(octets, 1));
+    put_byte(addr, 6, get_byte(octets, 2));
+    put_byte(addr, 7, get_byte(octets, 3));
+    var z = 8;
+    while (z < 16) {
+        put_byte(addr, z, 0);
+        z += 1;
+    }
+    var brc = 0;
+    unsafe {
+        brc = bind(sock, addr, 16);
+    };
+    if (brc != 0) {
+        let code = errno_value();
+        unsafe {
+            close(sock);
+        };
+        native_free(octets);
+        native_free(addr);
+        native_free(opt);
+        return err(Error::new(format("bind failed (errno={})", code)));
+    }
+    var lrc = 0;
+    unsafe {
+        lrc = listen(sock, LISTEN_BACKLOG);
+    };
+    native_free(octets);
+    native_free(addr);
+    native_free(opt);
+    if (lrc != 0) {
+        let code = errno_value();
+        unsafe {
+            close(sock);
+        };
+        return err(Error::new(format("listen failed (errno={})", code)));
+    }
+    return ok(sock);
+}
+
+/// 读取监听套接字实际绑定的本地端口。
+pub fn listener_local_port(sock: Int) -> Int {
+    let addr = native_alloc(16);
+    let lenbuf = native_alloc(4);
+    if (addr == 0 || lenbuf == 0) {
+        native_free(addr);
+        native_free(lenbuf);
+        return 0;
+    }
+    put_byte(lenbuf, 0, 16);
+    put_byte(lenbuf, 1, 0);
+    put_byte(lenbuf, 2, 0);
+    put_byte(lenbuf, 3, 0);
+    var rc = 0;
+    unsafe {
+        rc = getsockname(sock, addr, lenbuf);
+    };
+    var port = 0;
+    if (rc == 0) {
+        port = get_byte(addr, 2) * 256 + get_byte(addr, 3);
+    }
+    native_free(addr);
+    native_free(lenbuf);
+    return port;
+}
+
+/// 阻塞接受一个连接；失败返回 -1。
+pub fn accept_client(listener: Int) -> Int {
+    var client = 0 - 1;
+    unsafe {
+        client = accept(listener, 0, 0);
+    };
+    return client;
+}
+
+/// 为已接受连接设置收发超时（毫秒，0 表示不设置）。
+/// Linux SO_RCVTIMEO/SO_SNDTIMEO 使用 16 字节 struct timeval（tv_sec/tv_usec 均 8 字节）。
+pub fn set_client_timeout(sock: Int, recv_ms: Int, send_ms: Int) -> Unit {
+    let opt = native_alloc(16);
+    if (opt == 0) {
+        return;
+    }
+    if (recv_ms > 0) {
+        put_i64(opt, 0, recv_ms / 1000);
+        put_i64(opt, 8, (recv_ms % 1000) * 1000);
+        unsafe {
+            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, opt, 16);
+        };
+    }
+    if (send_ms > 0) {
+        put_i64(opt, 0, send_ms / 1000);
+        put_i64(opt, 8, (send_ms % 1000) * 1000);
+        unsafe {
+            setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, opt, 16);
+        };
+    }
+    native_free(opt);
+    return;
+}
+
+/// 接收最多 `cap` 字节到原生缓冲；返回读取字节数（0 连接关闭，<0 错误/超时）。
+pub fn recv_into(sock: Int, buf: Int, cap: Int) -> Int {
+    var n = 0;
+    unsafe {
+        n = recv(sock, buf, cap, 0);
+    };
+    return n;
+}
+
+/// 发送原生缓冲中的 `len` 字节，循环直到全部写出；成功返回 true。
+/// 使用 MSG_NOSIGNAL 避免对端关闭时触发 SIGPIPE 终止进程。
+pub fn send_all(sock: Int, buf: Int, len: Int) -> Bool {
+    var sent = 0;
+    var send_ok = true;
+    while (sent < len) {
+        var n = 0;
+        unsafe {
+            n = send(sock, buf + sent, len - sent, MSG_NOSIGNAL);
+        };
+        if (n <= 0) {
+            if (errno_value() == ERRNO_EINTR) {
+                // 被信号中断时重试。
+            } else {
+                send_ok = false;
+                sent = len;
+            }
+        } else {
+            sent += n;
+        }
+    }
+    return send_ok;
+}
+
+/// 关闭套接字。
+pub fn close_socket(sock: Int) -> Unit {
+    if (sock >= 0) {
+        unsafe {
+            close(sock);
+        };
+    }
+    return;
+}
+
+/// 短暂休眠（接受失败时的退避）。
+pub fn sleep_ms(ms: Int) -> Unit {
+    if (ms > 0) {
+        unsafe {
+            usleep(ms * 1000);
+        };
+    }
+    return;
+}
+
+/// 单调时钟毫秒数（CLOCK_MONOTONIC）。
+pub fn tick_ms() -> Int {
+    let ts = native_alloc(16);
+    if (ts == 0) {
+        return 0;
+    }
+    var rc = 0;
+    unsafe {
+        rc = clock_gettime(CLOCK_MONOTONIC, ts);
+    };
+    var ticks = 0;
+    if (rc == 0) {
+        let sec = get_i64(ts, 0);
+        let nsec = get_i64(ts, 8);
+        ticks = sec * 1000 + nsec / 1000000;
+    }
+    native_free(ts);
+    return ticks;
+}

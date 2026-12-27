@@ -1,0 +1,163 @@
+// Tailor Server 入口（Linux POSIX 交叉编译版，无插件依赖）。
+//
+// 用法：
+//   tailor_server [--host <addr>] [--port <port>] [--data-dir <dir>] [--token <token>]
+//   tailor_server --version
+//   tailor_server --help
+
+import std::cli;
+import std::string;
+import "native_buf.tess" as buf;
+import "native_net.tess" as native_net;
+import "native_fs.tess" as native_fs;
+import "server_posix.tess" as server;
+
+const TAILOR_VERSION: String = "0.1.0";
+const DEFAULT_HOST: String = "127.0.0.1";
+const DEFAULT_PORT: Int = 8080;
+const DEFAULT_DATA_DIR: String = "data";
+const PATH_BUFFER_CAP: Int = 4096;
+const ENSURE_WORK_BYTES: Int = 64;
+
+fn print_usage() -> Unit {
+    print("tailor-server - TLB package registry HTTP API\n");
+    print("usage:\n");
+    print("  tailor_server [--host <addr>] [--port <port>] [--data-dir <dir>] [--token <token>]\n");
+    print("  tailor_server --version\n");
+    print("  tailor_server --help\n");
+    print("options:\n");
+    print("  --host      listen address (default 127.0.0.1)\n");
+    print("  --port      listen port (default 8080)\n");
+    print("  --data-dir  package storage directory (default data)\n");
+    print("  --token     bearer token for write endpoints (default env TAILOR_TOKEN)\n");
+    return;
+}
+
+fn env_token() -> String {
+    match (cli::env("TAILOR_TOKEN")) {
+        case some(v) => {
+            return v;
+        }
+        case none => {
+            return "";
+        }
+    }
+}
+
+fn parse_port(text: String) -> Result<Int, Error> {
+    match (text.parse_int()) {
+        case some(v) => {
+            if (v < 1 || v > 65535) {
+                return err(Error::new("port must be in range 1..65535"));
+            }
+            return ok(v);
+        }
+        case none => {
+            return err(Error::new(format("invalid port: '{}'", text)));
+        }
+    }
+}
+
+fn copy_text(text: String, dst: Int) -> Int {
+    let n = text.len();
+    var i = 0;
+    while (i < n) {
+        buf::put_u8(dst, i, string::byte_at(text, i));
+        i += 1;
+    }
+    return n;
+}
+
+fn ensure_one(path_buf: Int, work: Int, path: String) -> Bool {
+    let n = copy_text(path, path_buf);
+    if (n <= 0) {
+        return true;
+    }
+    let cap: Int = PATH_BUFFER_CAP;
+    return native_fs::fs_ensure_dir(path_buf, cap, path_buf, n, work);
+}
+
+fn ensure_data_dirs(data_dir: String) -> Bool {
+    let cap: Int = PATH_BUFFER_CAP;
+    let path_buf = native_net::native_alloc(cap);
+    let work = native_net::native_alloc(ENSURE_WORK_BYTES);
+    if (path_buf == 0 || work == 0) {
+        native_net::native_free(path_buf);
+        native_net::native_free(work);
+        return false;
+    }
+    let packages_path = data_dir + "/packages";
+    let tmp_path = data_dir + "/tmp";
+    var all_ok = true;
+    all_ok = ensure_one(path_buf, work, data_dir) && all_ok;
+    all_ok = ensure_one(path_buf, work, packages_path) && all_ok;
+    all_ok = ensure_one(path_buf, work, tmp_path) && all_ok;
+    native_net::native_free(path_buf);
+    native_net::native_free(work);
+    return all_ok;
+}
+
+fn run_server(args: [String]) -> Result<Unit, Error> {
+    var host: String = DEFAULT_HOST;
+    var port: Int = DEFAULT_PORT;
+    var data_dir: String = DEFAULT_DATA_DIR;
+    var token = env_token();
+    var i = 1;
+    while (i < args.len()) {
+        let flag = args[i];
+        if (flag == "--host" || flag == "--port" || flag == "--data-dir" || flag == "--token") {
+            if (i + 1 >= args.len()) {
+                return err(Error::new(format("missing value for {}", flag)));
+            }
+            let value = args[i + 1];
+            if (flag == "--host") {
+                host = value;
+            } else if (flag == "--port") {
+                port = parse_port(value)?;
+            } else if (flag == "--data-dir") {
+                data_dir = value;
+            } else {
+                token = value;
+            }
+            i += 2;
+        } else {
+            return err(Error::new(format("unknown option: {}", flag)));
+        }
+    }
+    if (!ensure_data_dirs(data_dir)) {
+        return err(Error::new(format("failed to create data dirs: {}", data_dir)));
+    }
+    let started = native_net::tick_ms();
+    let version_text: String = TAILOR_VERSION;
+    print(format("tailor-server {}\n", version_text));
+    let cfg = server::Config {
+        host: host,
+        port: port,
+        data_dir: data_dir,
+        token: token,
+        started_tick_ms: started,
+    };
+    return server::serve(cfg);
+}
+
+fn main() -> Result<Unit, Error> {
+    let args = cli::args();
+    if (args.len() < 2) {
+        return run_server(args);
+    }
+    let first = args[1];
+    if (first == "--version" || first == "-v" || first == "version") {
+        let version_text: String = TAILOR_VERSION;
+        print(format("tailor_server {}\n", version_text));
+        return ok(());
+    }
+    if (first == "--help" || first == "-h" || first == "help") {
+        print_usage();
+        return ok(());
+    }
+    if (first.starts_with("--")) {
+        return run_server(args);
+    }
+    print_usage();
+    return err(Error::new(format("unknown command: {}", first)));
+}

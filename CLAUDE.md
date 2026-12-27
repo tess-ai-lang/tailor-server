@@ -39,6 +39,11 @@ Single-direction layering (no cycles): pure logic ← storage/validation/session
 | `src/native_api.tess` | wrapper over native modules | `ctx` persistent buffers + full API contract on native buffers: route match/segment decode, `/health`, list/search, detail, version meta, raw/Base64 downloads, delete version, upload create/chunk/status/complete/abort, 404/405/400 errors & auth; response assembled in native output buffer |
 | `src/server.tess` | wrapper (native transport + `tess_http` compat) | `serve` accept loop over `native_net` with reused 64 KiB request buffer and route literal table; every complete request goes to `native_api::handle` (zero plugin calls, zero Tess heap allocations, logging via `buffer_text`+`format`), overflow/closed errors via native error response, sends native output buffer; compat `read_request_text`/`write_response` still use `tess_http` for smoke tests |
 | `src/main.tess` | entry | CLI options (`--host`, `--port`, `--data-dir`, `--token`; no subcommand — running with no args starts the server), `--version`, `--help`, env `TAILOR_TOKEN`, startup |
+| `src/native_net_posix.tess` | wrapper (extern libc) | Linux POSIX variant of `native_net.tess` (same public Int API): libc `socket`/`bind`/`listen`/`accept`/`recv`/`send` (MSG_NOSIGNAL)/`close`/`setsockopt` (16-byte `timeval` timeouts)/`getsockname`, `calloc`/`free`, `usleep`, `clock_gettime(CLOCK_MONOTONIC)`; errno via `__errno_location` |
+| `src/native_fs_posix.tess` | wrapper (extern libc) | Linux POSIX variant of `native_fs.tess` (same public API): libc `open`/`read`/`write`/`lseek`/`stat`/`mkdir`/`rmdir`/`unlink`/`close`; `wide` buffer holds NUL-terminated UTF-8 paths; `tmp` param unused |
+| `src/server_posix.tess` | wrapper (native transport, no plugins) | Plugin-free `serve` loop for the Linux cross build (same flow as `server.tess` serve, own `Config` struct, ASCII log decode) |
+| `src/main_posix.tess` | entry (Linux cross build) | Plugin-free CLI entry; ensures `data/` `data/packages` `data/tmp` via `native_fs::fs_ensure_dir`, uses `native_net::tick_ms()` |
+| `deploy/docker/build.ps1` | deploy script | Stages `src/*.tess` in temp dir, swaps in POSIX backends and plugin-free `tess.toml`, builds Linux runtime archive, cross-compiles `x86_64-unknown-linux-gnu` ELF, writes `deploy/docker/output/{tailor_server,Dockerfile,build.sh}` (LF, UTF-8 no BOM); `output/` is gitignored |
 
 Data dir default `data/` (runtime-created; the repo root `data/` dir is not gitignored — use `--data-dir output/...` for local runs or clean up). Temp upload/encode files live under `<data_dir>/tmp/`.
 
@@ -109,6 +114,7 @@ tessc fmt src tests
 tessc check --diagnostics=json src/ tests
 tessc test --format=json tests/tailor_logic_test.tess
 powershell -File build.ps1          # -> dist/tailor_server.exe (slow static build)
+powershell -File deploy/docker/build.ps1   # -> deploy/docker/output/{tailor_server (Linux ELF), Dockerfile, build.sh}
 tessc run tests/tailor_plugin_smoke.tess   # in-process TCP loopback smoke, run from repo root
 dist/tailor_server.exe --port 8080 --data-dir output/demo-data
 tessc fmt --check src tests
@@ -118,6 +124,8 @@ tessc fmt --check src tests
 - `tessc run` / `tessc test` are host-target only; `tessc build --plugin-mode=static` from the repo root uses the root `tess.toml`.
 - End-to-end acceptance of the built binary uses `dist/tailor_server.exe [options]` (no subcommand) plus curl/Python (see `README.md` "分片上传流程与示例" and download curl commands).
 - POSIX builds require POSIX-target `.tlb`s in `libs/` (rebuild from sibling repos with `build.ps1 -Platform posix`); `build.ps1 -Platform posix` validates targets.
+- **Linux Docker cross build (`deploy/docker/build.ps1`) bypasses plugins entirely**: plugin-mode builds reject non-host targets (`E4020`), and plugin libs are Windows-target, so the script stages `src/*.tess` in a temp dir, overwrites `native_net.tess`/`native_fs.tess` with the `*_posix.tess` variants, writes a plugin-free `tess.toml`, runs `tessc build-runtime --target x86_64-unknown-linux-gnu` into `<stage>/runtime/prebuilt/x86_64-unknown-linux-gnu/libtessrt.a` (tessc requires that project-local layout; `TESS_RUNTIME_ARCHIVE`/absolute Windows paths failed), then `tessc build --target x86_64-unknown-linux-gnu -o tailor_server src/main_posix.tess` from the stage cwd (use relative forward-slash `-o` paths — `build-runtime` fails on absolute Windows paths). Output ELF links `libc.so.6` + `/lib64/ld-linux-x86-64.so.2`; `Dockerfile` uses `debian:bookworm-slim`. Cross-compiled binaries cannot be run on Windows (no WSL/Docker here) — verify on the Linux host with `sh build.sh` + `docker run` + `GET /health`.
+- `tessc check src/ tests` also checks the plugin-free `*_posix.tess`/`main_posix.tess`/`server_posix.tess` on the Windows host (they import the standard module names, so `src/` stays valid); no changes to the Windows build path.
 
 ## API quick reference
 
@@ -130,7 +138,7 @@ tessc fmt --check src tests
 
 ## Layout and conventions
 
-- `doc/` holds the language manual and project specification; `libs/` holds external dependency `.tlb` files.
+- `doc/` holds the language manual and project specification; `libs/` holds external dependency `.tlb` files; `deploy/docker/` holds the Linux Docker deployment script and its generated `output/` (gitignored).
 - Ignored artifact dirs (per `.gitignore`): `dist/`, `output/`, `compiler/target/`, `compiler-tess/build/`, `runtime/prebuilt/`, `deploy/{debain,win64}/packages`, `*.exe`.
 - Naming: types/enum variants `PascalCase`; functions/variables/fields `snake_case`; constants `UPPER_SNAKE_CASE`.
 - Error message convention in store/upload/tlbcheck layers: `{kind}: {detail}` (e.g. `not found: package 'x'`); API maps these to HTTP status/codes.
