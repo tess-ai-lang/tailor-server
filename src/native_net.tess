@@ -1,0 +1,356 @@
+// Tailor Server 原生传输层：直接调用 Winsock / kernel32（extern 仅 Int/Float64/Unit 签名），
+// 不经过插件导出桥接、不在热路径分配任何 Tess 堆对象。
+// 提供监听、接受、收发与关闭的 Int 句柄接口；所有缓冲区由调用方以原生地址传入。
+
+import std::string;
+
+extern "ws2_32.dll" fn WSAStartup(version: Int, data: Int) -> Int;
+extern "ws2_32.dll" fn WSACleanup() -> Int;
+extern "ws2_32.dll" fn WSAGetLastError() -> Int;
+extern "ws2_32.dll" fn socket(af: Int, stype: Int, protocol: Int) -> Int;
+extern "ws2_32.dll" fn bind(s: Int, name: Int, namelen: Int) -> Int;
+extern "ws2_32.dll" fn listen(s: Int, backlog: Int) -> Int;
+extern "ws2_32.dll" fn accept(s: Int, addr: Int, addrlen: Int) -> Int;
+extern "ws2_32.dll" fn recv(s: Int, buf: Int, len: Int, flags: Int) -> Int;
+extern "ws2_32.dll" fn send(s: Int, buf: Int, len: Int, flags: Int) -> Int;
+extern "ws2_32.dll" fn closesocket(s: Int) -> Int;
+extern "ws2_32.dll" fn setsockopt(s: Int, level: Int, name: Int, value: Int, value_len: Int) -> Int;
+extern "ws2_32.dll" fn getsockname(s: Int, name: Int, name_len: Int) -> Int;
+extern fn GetProcessHeap() -> Int;
+extern fn HeapAlloc(heap: Int, flags: Int, bytes: Int) -> Int;
+extern fn HeapFree(heap: Int, flags: Int, memory: Int) -> Int;
+extern fn Sleep(ms: Int) -> Unit;
+
+const AF_INET: Int = 2;
+const SOCK_STREAM: Int = 1;
+const PROTO_TCP: Int = 6;
+const SOL_SOCKET: Int = 0xFFFF;
+const SO_REUSEADDR: Int = 4;
+const SO_RCVTIMEO: Int = 0x1006;
+const SO_SNDTIMEO: Int = 0x1007;
+const LISTEN_BACKLOG: Int = 128;
+
+fn put_byte(ptr: Int, off: Int, value: Int) -> Unit {
+    unsafe {
+        store_u8(ptr + off, value);
+    };
+    return;
+}
+
+fn get_byte(ptr: Int, off: Int) -> Int {
+    var value = 0;
+    unsafe {
+        value = load_u8(ptr + off);
+    };
+    return value;
+}
+
+/// 原生堆分配（零初始化），失败返回 0。
+pub fn native_alloc(size: Int) -> Int {
+    var heap = 0;
+    var ptr = 0;
+    unsafe {
+        heap = GetProcessHeap();
+        if (heap != 0 && size > 0) {
+            ptr = HeapAlloc(heap, 8, size);
+        }
+    };
+    return ptr;
+}
+
+/// 释放 `native_alloc` 分配的块。
+pub fn native_free(ptr: Int) -> Unit {
+    if (ptr == 0) {
+        return;
+    }
+    var heap = 0;
+    unsafe {
+        heap = GetProcessHeap();
+        if (heap != 0) {
+            HeapFree(heap, 0, ptr);
+        }
+    };
+    return;
+}
+
+/// 初始化 Winsock，返回 0 表示成功。
+pub fn net_startup() -> Int {
+    let data = native_alloc(512);
+    if (data == 0) {
+        return 10055;
+    }
+    var rc = 0;
+    unsafe {
+        rc = WSAStartup(0x0202, data);
+    };
+    native_free(data);
+    return rc;
+}
+
+/// 结束 Winsock。
+pub fn net_cleanup() -> Unit {
+    unsafe {
+        WSACleanup();
+    };
+    return;
+}
+
+/// 将点分十进制 IPv4 文本解析为 4 个字节（写入调用方提供的 4 字节原生缓冲）。
+/// 仅接受数字与 '.'；`localhost` 映射为 127.0.0.1。返回 true 表示成功。
+fn parse_ipv4(host: &String, octets: Int) -> Bool {
+    let text = host.to_string();
+    let n = text.len();
+    if (n == 0) {
+        return false;
+    }
+    if (n == 9) {
+        let a = string::byte_at(text, 0);
+        let b = string::byte_at(text, 1);
+        let c = string::byte_at(text, 2);
+        let d = string::byte_at(text, 3);
+        let e = string::byte_at(text, 4);
+        let f = string::byte_at(text, 5);
+        let g = string::byte_at(text, 6);
+        let h = string::byte_at(text, 7);
+        let i = string::byte_at(text, 8);
+        if (a == 108 && b == 111 && c == 99 && d == 97 && e == 108 && f == 104 && g == 111 && h == 115 && i == 116) {
+            put_byte(octets, 0, 127);
+            put_byte(octets, 1, 0);
+            put_byte(octets, 2, 0);
+            put_byte(octets, 3, 1);
+            return true;
+        }
+    }
+    var index = 0;
+    var part = 0;
+    var value = 0;
+    var digits = 0;
+    while (index < n) {
+        let ch = string::byte_at(text, index);
+        if (ch == 46) {
+            if (digits == 0 || value > 255 || part >= 4) {
+                return false;
+            }
+            put_byte(octets, part, value);
+            part += 1;
+            value = 0;
+            digits = 0;
+        } else if (ch >= 48 && ch <= 57) {
+            value = value * 10 + (ch - 48);
+            digits += 1;
+            if (value > 255 || digits > 3) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        index += 1;
+    }
+    if (digits == 0 || value > 255 || part != 3) {
+        return false;
+    }
+    put_byte(octets, part, value);
+    return true;
+}
+
+/// 创建监听套接字并开始监听，返回套接字句柄（失败返回 -1）。
+pub fn open_listener(host: String, port: Int) -> Result<Int, Error> {
+    if (port < 0 || port > 65535) {
+        return err(Error::new("invalid port"));
+    }
+    let octets = native_alloc(4);
+    let addr = native_alloc(16);
+    let opt = native_alloc(8);
+    if (octets == 0 || addr == 0 || opt == 0) {
+        native_free(octets);
+        native_free(addr);
+        native_free(opt);
+        return err(Error::new("out of memory: failed to allocate socket buffers"));
+    }
+    let parsed = parse_ipv4(&host, octets);
+    if (!parsed) {
+        native_free(octets);
+        native_free(addr);
+        native_free(opt);
+        return err(Error::new(format("invalid listen host (IPv4 or localhost required): {}", host)));
+    }
+    var sock = -1;
+    unsafe {
+        sock = socket(AF_INET, SOCK_STREAM, PROTO_TCP);
+    };
+    if (sock < 0) {
+        let code = wsa_error();
+        native_free(octets);
+        native_free(addr);
+        native_free(opt);
+        return err(Error::new(format("socket failed (wsa={})", code)));
+    }
+    put_byte(opt, 0, 1);
+    put_byte(opt, 1, 0);
+    put_byte(opt, 2, 0);
+    put_byte(opt, 3, 0);
+    var rc = 0;
+    unsafe {
+        rc = setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, opt, 4);
+    };
+    // sockaddr_in：2 字节 little-endian 地址族 + 2 字节网络序端口 + 4 字节 IPv4 + 8 字节零。
+    put_byte(addr, 0, 2);
+    put_byte(addr, 1, 0);
+    put_byte(addr, 2, (port / 256) % 256);
+    put_byte(addr, 3, port % 256);
+    put_byte(addr, 4, get_byte(octets, 0));
+    put_byte(addr, 5, get_byte(octets, 1));
+    put_byte(addr, 6, get_byte(octets, 2));
+    put_byte(addr, 7, get_byte(octets, 3));
+    var z = 8;
+    while (z < 16) {
+        put_byte(addr, z, 0);
+        z += 1;
+    }
+    var brc = 0;
+    unsafe {
+        brc = bind(sock, addr, 16);
+    };
+    if (brc != 0) {
+        let code = wsa_error();
+        unsafe {
+            closesocket(sock);
+        };
+        native_free(octets);
+        native_free(addr);
+        native_free(opt);
+        return err(Error::new(format("bind failed (wsa={})", code)));
+    }
+    var lrc = 0;
+    unsafe {
+        lrc = listen(sock, LISTEN_BACKLOG);
+    };
+    native_free(octets);
+    native_free(addr);
+    native_free(opt);
+    if (lrc != 0) {
+        let code = wsa_error();
+        unsafe {
+            closesocket(sock);
+        };
+        return err(Error::new(format("listen failed (wsa={})", code)));
+    }
+    return ok(sock);
+}
+
+fn wsa_error() -> Int {
+    var code = 0;
+    unsafe {
+        code = WSAGetLastError();
+    };
+    return code;
+}
+
+/// 读取监听套接字实际绑定的本地端口。
+pub fn listener_local_port(sock: Int) -> Int {
+    let addr = native_alloc(16);
+    let lenbuf = native_alloc(8);
+    if (addr == 0 || lenbuf == 0) {
+        native_free(addr);
+        native_free(lenbuf);
+        return 0;
+    }
+    put_byte(lenbuf, 0, 16);
+    put_byte(lenbuf, 1, 0);
+    put_byte(lenbuf, 2, 0);
+    put_byte(lenbuf, 3, 0);
+    var rc = 0;
+    unsafe {
+        rc = getsockname(sock, addr, lenbuf);
+    };
+    var port = 0;
+    if (rc == 0) {
+        port = get_byte(addr, 2) * 256 + get_byte(addr, 3);
+    }
+    native_free(addr);
+    native_free(lenbuf);
+    return port;
+}
+
+/// 阻塞接受一个连接；失败返回 -1。
+pub fn accept_client(listener: Int) -> Int {
+    var client = -1;
+    unsafe {
+        client = accept(listener, 0, 0);
+    };
+    return client;
+}
+
+/// 为已接受连接设置收发超时（毫秒，0 表示不设置）。
+pub fn set_client_timeout(sock: Int, recv_ms: Int, send_ms: Int) -> Unit {
+    let opt = native_alloc(8);
+    if (opt == 0) {
+        return;
+    }
+    if (recv_ms > 0) {
+        put_byte(opt, 0, recv_ms % 256);
+        put_byte(opt, 1, (recv_ms / 256) % 256);
+        put_byte(opt, 2, (recv_ms / 65536) % 256);
+        put_byte(opt, 3, (recv_ms / 16777216) % 256);
+        unsafe {
+            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, opt, 4);
+        };
+    }
+    if (send_ms > 0) {
+        put_byte(opt, 0, send_ms % 256);
+        put_byte(opt, 1, (send_ms / 256) % 256);
+        put_byte(opt, 2, (send_ms / 65536) % 256);
+        put_byte(opt, 3, (send_ms / 16777216) % 256);
+        unsafe {
+            setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, opt, 4);
+        };
+    }
+    native_free(opt);
+    return;
+}
+
+/// 接收最多 `cap` 字节到原生缓冲；返回读取字节数（0 连接关闭，<0 错误/超时）。
+pub fn recv_into(sock: Int, buf: Int, cap: Int) -> Int {
+    var n = 0;
+    unsafe {
+        n = recv(sock, buf, cap, 0);
+    };
+    return n;
+}
+
+/// 发送原生缓冲中的 `len` 字节，循环直到全部写出；成功返回 true。
+pub fn send_all(sock: Int, buf: Int, len: Int) -> Bool {
+    var sent = 0;
+    var send_ok = true;
+    while (sent < len) {
+        var n = 0;
+        unsafe {
+            n = send(sock, buf + sent, len - sent, 0);
+        };
+        if (n <= 0) {
+            send_ok = false;
+            sent = len;
+        } else {
+            sent += n;
+        }
+    }
+    return send_ok;
+}
+
+/// 关闭套接字。
+pub fn close_socket(sock: Int) -> Unit {
+    if (sock >= 0) {
+        unsafe {
+            closesocket(sock);
+        };
+    }
+    return;
+}
+
+/// 短暂休眠（接受失败时的退避）。
+pub fn sleep_ms(ms: Int) -> Unit {
+    unsafe {
+        Sleep(ms);
+    };
+    return;
+}

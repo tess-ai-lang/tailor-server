@@ -19,7 +19,7 @@ Tess 语言工程，宿主平台 Windows x86-64（`tessc 0.6.20.0`，手册 v0.6
 
 - **仅 HTTP/1.1 明文**：`tess_http` 不支持 TLS；生产环境请置于反向代理（HTTPS）之后。服务为单线程同步模型，逐请求串行处理。
 - **请求体大小限制（重要）**：本服务经 `tess_http` 0.1.4 的零 String 原生缓冲导出 `server_read_request_into` 读取请求（宿主原生缓冲上限 64 KiB，启动时分配一次并在请求间复用；请求行直接由 `load_u8` 从原生缓冲解析，仅需要 query/headers/body 的路由才解码整条请求文本；超过上限返回 400 `invalid_request`）。因此**发布必须走分片上传**：每片请求体为 Base64 文本，最多 `16384` 个字符（解码后最多 `12288` 字节）；单个包（合并后）上限 16 MiB，分片数上限 4096。
-- **请求处理内存优化**：宿主按路由懒解析请求部件（method/path 直接从复用的 64 KiB 原生请求缓冲解析并复用于日志，query/headers/body 按需解析，未启用鉴权时跳过头解析；`/` 404、`/health` 等不需要请求部件的路由不分配整条请求 String）；不存在每请求的缓冲 alloc/free；`buffer_text` 每 16 码点批量 `format` 并按 128 字符块拼接；固定错误码与安全 ASCII 错误消息用单次 `format` 直接嵌入模板（不调用 `json_quote`）；响应由宿主直接拼完整 HTTP/1.1 报文并通过 `server_write_response` 写出（绕开插件 `build_response`）；配合 `tess_http` 0.1.4（`tess_net 0.1.3` 关闭即释放流句柄）与 `tessc 0.6.20` 宿主临时 String 回收，显著降低每请求内存残留且去掉了随请求长度线性增长的残留。
+- **请求处理内存优化**：`serve` 使用宿主原生传输层（`native_net.tess` 直接调用 Winsock/kernel32，启动时一次性分配并复用 64 KiB 请求缓冲 / 128 KiB 响应缓冲 / 8 KiB 发送缓冲，零插件调用）；`native_http.tess` 在原生缓冲上完成请求帧扫描与路由判定，`/` 及所有 NotFound 路径由宿主原生构造 404 响应（零 Tess 堆分配、零插件桥接 Result，持续访问 `GET /` 每请求内存增量为 0 B）；其余已知路由仍交给既有 API 管线（`api::handle_request_from_buffer`，按需解码请求部件，响应由宿主 `response_text` 拼好整包后经原生套接字写出）。兼容包装 `read_request_text`/`write_response` 仍走 `tess_http` 供冒烟测试使用。详见 `output/memory/memory-leak-report-root-path-0.1.4-root-cause.md`。
 - **下载原始字节**：服务端响应可逐字节写出原始 `.tlb`（已实测通过）；但 `tess_http` 客户端读取响应时同样按 UTF-8 解码，且 `tess_json` 解析大 JSON 文档为二次复杂度，**Tess 客户端请使用 `?encoding=base64&limit=12288` 分页下载**（每页 Base64 ≤ 16384 字符）。原始下载响应在服务端由宿主拼接完整响应文本（头部 + 正文），属于 O(n) 开销，适用于 curl/Python 等通用客户端；`encoding=base64` 不分页的整包响应适合小包或非 Tess 客户端。
 - **Base64 下载响应的构造**：受 Tess 字符串拼接 O(n²) 限制，服务端先线性编码为字节数组，再经 `data_dir/tmp/encode.tmp` 临时文件转为字符串（用完即删）。单线程模型下临时文件不冲突；请勿并发运行多个同 `data_dir` 的服务实例。
 - **临时数据**：上传会话存放在 `data_dir/tmp/uploads/`；正常完成或被 `DELETE` 中止时会清理。若客户端中途放弃，需要手动清理 `data_dir/tmp/` 下残留会话。
@@ -50,7 +50,9 @@ src/
   uploads.tess                上传会话层：会话创建/读取、分片落盘、合并与清理
   reqline.tess                传输辅助：原生缓冲 UTF-8 解码（16 码点批量 format）与请求行解析（热路径 parse_native_request_line 直读原生缓冲；兼容路径 request_line_into）
   api.tess                    API 层：路由分发（按路由懒解析请求部件、借用单出口）、鉴权、JSON 解析/构造、查询/下载/删除/上传端点处理
-  server.tess                 传输层：tess_http 监听、复用 64 KiB 原生缓冲零 String 读请求并直读原生缓冲解析请求行、宿主自拼整包响应经 server_write_response 写出与日志
+  native_net.tess             原生传输：Winsock/kernel32 extern、监听/接受/收发/关闭、原生堆缓冲（Int 接口，零插件调用、零 Tess 堆分配）
+  native_http.tess            原生 HTTP 帧扫描（header_end / Content-Length / chunked 完成判定）与 NotFound 零分配 404 响应构造（启动时初始化字面量表）
+  server.tess                 传输层：serve 走 native_net 循环与 native_http NotFound 快路径（/ 每请求 0 B 增长），其余路由回退 API 管线并原生发送；兼容包装 read_request_text/write_response 保留给冒烟测试
 tests/
   tailor_logic_test.tess      纯逻辑层单元测试（tessc test，直接导入 src/validate.tess 与 src/routes.tess）
   tailor_plugin_smoke.tess    插件冒烟 + 同进程 TCP 回环端到端（tessc run，覆盖全部端点与错误路径）

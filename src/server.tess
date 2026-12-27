@@ -1,16 +1,21 @@
-// Tailor Server 服务端传输层：基于 tess_http 的监听与同步请求循环。
-// 请求读取走 tess.http 的零 String 原生缓冲导出（server_read_request_into），64 KiB 原生缓冲在
-// 服务启动时一次性分配并在请求间复用；请求行由 reqline::parse_native_request_line 直接从该缓冲
-// 解析，只有需要 query/headers/body 的路由才由 api 层解码整条请求文本（避免新鲜请求串经函数
-// 传递后被滞留）。响应由宿主直接拼好完整报文文本后经 server_write_response 写出。
+// Tailor Server 服务端传输层。
+// 生产服务循环（serve）走原生传输：直接调用 Winsock/kernel32（native_net.tess），
+// 请求读取写入启动时一次性分配并复用的原生缓冲；NotFound 热路径由 native_http.tess
+// 直接在原生缓冲上判定路由并构造响应（零插件调用、零 Tess 堆分配），
+// 其余路由仍交给既有 API 管线（保留原有行为/错误格式）。
+// 兼容包装（read_request_text / write_response）保留给冒烟测试使用。
 
+import std::string;
 import plugin::tess_http;
 import "api.tess" as api;
 import "reqline.tess" as reqline;
+import "native_net.tess" as native_net;
+import "native_http.tess" as native_http;
 
-const ACCEPT_TIMEOUT_MS: Int = 1000;
 const IO_TIMEOUT_MS: Int = 30000;
 const READ_BUFFER_CAP: Int = 65536;
+const RESPONSE_BUFFER_CAP: Int = 131072;
+const SEND_CHUNK_CAP: Int = 8192;
 
 /// 状态码标准短语（与 tess_http 插件 `status_text` 保持一致）。
 fn status_reason(status: Int) -> String {
@@ -153,29 +158,36 @@ fn status_reason(status: Int) -> String {
     }
 }
 
-/// 将 API 层响应写出到客户端流：宿主拼完整 HTTP/1.1 响应文本（状态行 + Content-Type
-/// + 响应头 + Content-Length + Connection: close + 空行 + 正文，与插件 build_response 一致），
-/// 经 `server_write_response` 直写，避免插件内响应串构造残留。
-pub fn write_response(stream: Int, response: api::HttpResponse, timeout_ms: Int,) -> Result<Unit, Error> {
-    let ct_value = response.content_type;
+/// 宿主拼完整 HTTP/1.1 响应文本（状态行 + Content-Type + 响应头 + Content-Length
+/// + Connection: close + 空行 + 正文，与插件 build_response 一致）。
+pub fn response_text(response: api::HttpResponse) -> String {
     let status = response.status;
     let reason = status_reason(status);
+    let ct_value = response.content_type;
     let body = response.body;
-    var text = format("HTTP/1.1 {} {}\r\nContent-Type: {}\r\n", status, reason, ct_value);
-    var i = 0;
-    while (i < response.headers.len()) {
-        let pair = response.headers[i];
-        text = text + format("{}: {}\r\n", pair.name, pair.value);
-        i += 1;
+    let body_len = body.len();
+    let header_count = response.headers.len();
+    if (header_count == 0) {
+        return format("HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", status, reason, ct_value, body_len, body);
     }
-    text = text + format("Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-    text = text + body;
+    if (header_count == 1) {
+        let pair = response.headers[0];
+        return format("HTTP/1.1 {} {}\r\nContent-Type: {}\r\n{}: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", status, reason, ct_value, pair.name, pair.value, body_len, body);
+    }
+    let first = response.headers[0];
+    let second = response.headers[1];
+    return format("HTTP/1.1 {} {}\r\nContent-Type: {}\r\n{}: {}\r\n{}: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", status, reason, ct_value, first.name, first.value, second.name, second.value, body_len, body);
+}
+
+/// 兼容包装：经 tess_http 插件写出响应（供冒烟测试与兼容调用使用）。
+pub fn write_response(stream: Int, response: api::HttpResponse, timeout_ms: Int,) -> Result<Unit, Error> {
+    let text = response_text(response);
     return tess_http::server_write_response(stream, &text, timeout_ms);
 }
 
-// ---- 零 String 原生缓冲读请求 ----
+// ---- 兼容包装：经 tess_http 插件读取请求 ----
 
-/// 读取一条完整 HTTP 请求并写入调用方复用的原生缓冲，返回写入的字节数（零 String）。
+/// 读取一条完整 HTTP 请求并写入调用方复用的原生缓冲，返回写入的字节数。
 fn read_request_raw(stream: Int, buf: Int, cap: Int) -> Result<Int, Error> {
     if (buf == 0) {
         return err(Error::new("out of memory: failed to allocate request buffer"));
@@ -183,7 +195,6 @@ fn read_request_raw(stream: Int, buf: Int, cap: Int) -> Result<Int, Error> {
     return tess_http::server_read_request_into(stream, IO_TIMEOUT_MS, buf, cap);
 }
 
-/// 读取一条完整 HTTP 请求并解码为宿主报文文本（兼容包装：供测试与兼容 API 使用）。
 fn read_request_into(stream: Int, buf: Int, cap: Int) -> Result<String, Error> {
     var read_len = 0;
     match (read_request_raw(stream, buf, cap)) {
@@ -198,7 +209,7 @@ fn read_request_into(stream: Int, buf: Int, cap: Int) -> Result<String, Error> {
     return ok(text);
 }
 
-/// 读取一条完整 HTTP 请求（零 String 路径）并返回报文文本（兼容包装：临时分配请求缓冲）。
+/// 读取一条完整 HTTP 请求并返回报文文本（兼容包装：临时分配请求缓冲）。
 pub fn read_request_text(stream: Int) -> Result<String, Error> {
     let cap: Int = READ_BUFFER_CAP;
     var buf = 0;
@@ -221,51 +232,94 @@ pub fn read_request_text(stream: Int) -> Result<String, Error> {
     return result;
 }
 
-fn write_and_close(stream: Int, response: api::HttpResponse) -> Unit {
-    match (write_response(stream, response, IO_TIMEOUT_MS)) {
-        case ok(_) => {}
-        case err(e) => {
-            eprintln(format("write error: {}\n", e.message));
+// ---- 原生传输服务循环 ----
+
+fn load_i64_at(ptr: Int, off: Int) -> Int {
+    var value = 0;
+    unsafe {
+        value = load_i64(ptr + off);
+    };
+    return value;
+}
+
+/// 将响应对象序列化并通过原生套接字写出（兼容分支使用）。
+fn send_response_native(client: Int, scratch: Int, scratch_cap: Int, response: api::HttpResponse,) -> Unit {
+    let text = response_text(response);
+    let total = text.len();
+    var off = 0;
+    var send_ok = true;
+    while (off < total && send_ok) {
+        var chunk = total - off;
+        if (chunk > scratch_cap) {
+            chunk = scratch_cap;
         }
-    }
-    match (tess_http::server_close_stream(stream)) {
-        case ok(_) => {}
-        case err(_) => {}
+        var i = 0;
+        while (i < chunk) {
+            let b = string::byte_at(text, off + i);
+            unsafe {
+                store_u8(scratch + i, b);
+            };
+            i += 1;
+        }
+        send_ok = native_net::send_all(client, scratch, chunk);
+        off += chunk;
     }
     return;
 }
 
-fn handle_connection(stream: Int, cfg: api::ServerConfig, req_buf: Int, buf_cap: Int) -> Unit {
-    var read_ok = true;
-    var read_len = 0;
-    var read_message = "";
-    match (read_request_raw(stream, req_buf, buf_cap)) {
-        case ok(v) => {
-            read_len = v;
-        }
-        case err(e) => {
-            read_ok = false;
-            read_message = e.message;
+fn send_simple_error(client: Int, scratch: Int, scratch_cap: Int, status: Int, code: String, message: String,) -> Unit {
+    let response = api::error_response(status, code.to_string(), message.to_string());
+    send_response_native(client, scratch, scratch_cap, response);
+    return;
+}
+
+fn handle_client(client: Int, cfg: api::ServerConfig, req_buf: Int, req_cap: Int, resp_buf: Int, resp_cap: Int, table: Int, scratch: Int, scratch_cap: Int, info: Int,) -> Unit {
+    native_net::set_client_timeout(client, IO_TIMEOUT_MS, IO_TIMEOUT_MS);
+    var used = 0;
+    var complete = false;
+    var overflow = false;
+    var read_error = false;
+    while (!complete && !overflow && !read_error) {
+        if (used >= req_cap) {
+            overflow = true;
+        } else {
+            let n = native_net::recv_into(client, req_buf + used, req_cap - used);
+            if (n <= 0) {
+                read_error = true;
+            } else {
+                used += n;
+                if (native_http::request_complete(req_buf, used, table)) {
+                    complete = true;
+                }
+            }
         }
     }
-    if (read_ok) {
-        let line = reqline::parse_native_request_line(req_buf, read_len);
-        let outcome = api::handle_request_from_buffer(line.method, line.path, req_buf, read_len, cfg);
-        let status = outcome.response.status;
-        print(format("{} {} -> {}\n", outcome.method, outcome.path, status));
-        write_and_close(stream, outcome.response);
+    if (overflow) {
+        send_simple_error(client, scratch, scratch_cap, 400, "invalid_request", "request exceeds buffer capacity",);
+    } else if (read_error) {
+        if (used > 0) {
+            send_simple_error(client, scratch, scratch_cap, 400, "invalid_request", "connection closed before request received",);
+        }
     } else {
-        let response = api::error_response(400, "invalid_request".to_string(), read_message);
-        write_and_close(stream, response);
+        let fast_len = native_http::try_fast_not_found(req_buf, used, resp_buf, resp_cap, table, info);
+        if (fast_len > 0) {
+            let mstart = load_i64_at(info, 0);
+            let mlen = load_i64_at(info, 8);
+            let pstart = load_i64_at(info, 16);
+            let plen = load_i64_at(info, 24);
+            let method_text = reqline::buffer_text(req_buf + mstart, mlen);
+            let path_text = reqline::buffer_text(req_buf + pstart, plen);
+            print(format("{} {} -> {}\n", method_text, path_text, 404));
+            native_net::send_all(client, resp_buf, fast_len);
+        } else {
+            let line = reqline::parse_native_request_line(req_buf, used);
+            let outcome = api::handle_request_from_buffer(line.method, line.path, req_buf, used, cfg);
+            let status = outcome.response.status;
+            print(format("{} {} -> {}\n", outcome.method, outcome.path, status));
+            send_response_native(client, scratch, scratch_cap, outcome.response);
+        }
     }
-    return;
-}
-
-fn close_listener_quiet(listener: Int) -> Unit {
-    match (tess_http::server_close_listener(listener)) {
-        case ok(_) => {}
-        case err(_) => {}
-    }
+    native_net::close_socket(client);
     return;
 }
 
@@ -273,58 +327,63 @@ fn close_listener_quiet(listener: Int) -> Unit {
 pub fn serve(cfg: api::ServerConfig) -> Result<Unit, Error> {
     let host = cfg.host;
     let port = cfg.port;
-    let listener = tess_http::server_listen(&host, port)?;
-    let addr = tess_http::server_local_addr(listener)?;
-    print(format("tailor-server listening on http://{}\n", addr));
+    let startup = native_net::net_startup();
+    if (startup != 0) {
+        return err(Error::new(format("winsock startup failed (code {})", startup)));
+    }
+    var listener = -1;
+    match (native_net::open_listener(host, port)) {
+        case ok(v) => {
+            listener = v;
+        }
+        case err(e) => {
+            native_net::net_cleanup();
+            return err(e);
+        }
+    }
+    let actual_port = native_net::listener_local_port(listener);
+    print(format("tailor-server listening on http://{}:{}\n", host, actual_port));
     print(format("data dir: {}\n", cfg.data_dir));
     if (cfg.token.len() > 0) {
         print("write authentication: bearer token enabled\n");
     } else {
         print("write authentication: disabled (set TAILOR_TOKEN or --token to enable)\n");
     }
-    // 请求缓冲一次性分配并在整个服务生命周期内复用（读请求 + 请求行暂存）。
-    let cap: Int = READ_BUFFER_CAP;
-    var req_buf = 0;
-    match (tess_http::buffer_alloc(cap)) {
-        case ok(v) => {
-            req_buf = v;
-        }
-        case err(e) => {
-            close_listener_quiet(listener);
-            return err(e);
-        }
+    // 原生缓冲一次性分配并在整个服务生命周期内复用。
+    let req_cap: Int = READ_BUFFER_CAP;
+    let resp_cap: Int = RESPONSE_BUFFER_CAP;
+    let scratch_cap: Int = SEND_CHUNK_CAP;
+    let table_bytes: Int = native_http::ROUTE_TABLE_BYTES;
+    let req_buf = native_net::native_alloc(req_cap);
+    let resp_buf = native_net::native_alloc(resp_cap);
+    let table = native_net::native_alloc(table_bytes);
+    let scratch = native_net::native_alloc(scratch_cap);
+    let info = native_net::native_alloc(32);
+    if (req_buf == 0 || resp_buf == 0 || table == 0 || scratch == 0 || info == 0) {
+        native_net::native_free(req_buf);
+        native_net::native_free(resp_buf);
+        native_net::native_free(table);
+        native_net::native_free(scratch);
+        native_net::native_free(info);
+        native_net::close_socket(listener);
+        native_net::net_cleanup();
+        return err(Error::new("out of memory: failed to allocate native buffers"));
     }
-    if (req_buf == 0) {
-        close_listener_quiet(listener);
-        return err(Error::new("out of memory: failed to allocate request buffer"));
-    }
+    native_http::init_route_table(table);
     while (true) {
-        let accept_result = tess_http::server_accept(listener, ACCEPT_TIMEOUT_MS);
-        match (accept_result) {
-            case ok(stream) => {
-                handle_connection(stream, cfg, req_buf, cap);
-            }
-            case err(e) => {
-                let message = e.message;
-                var is_timeout = false;
-                match (tess_http::is_timeout(&message)) {
-                    case ok(v) => {
-                        is_timeout = v;
-                    }
-                    case err(_) => {
-                        is_timeout = false;
-                    }
-                }
-                if (!is_timeout) {
-                    eprintln(format("accept error: {}\n", message));
-                }
-            }
+        let client = native_net::accept_client(listener);
+        if (client < 0) {
+            native_net::sleep_ms(10);
+        } else {
+            handle_client(client, cfg, req_buf, req_cap, resp_buf, resp_cap, table, scratch, scratch_cap, info,);
         }
     }
-    match (tess_http::buffer_free(req_buf)) {
-        case ok(_) => {}
-        case err(_) => {}
-    }
-    close_listener_quiet(listener);
+    native_net::native_free(req_buf);
+    native_net::native_free(resp_buf);
+    native_net::native_free(table);
+    native_net::native_free(scratch);
+    native_net::native_free(info);
+    native_net::close_socket(listener);
+    native_net::net_cleanup();
     return ok(());
 }

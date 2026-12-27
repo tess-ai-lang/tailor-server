@@ -1,0 +1,617 @@
+// Tailor Server 原生 HTTP 帧解析与零分配 404 快路径。
+// 全部基于调用方原生请求缓冲（Int 地址 + 字节长度）工作：不调用任何插件导出、
+// 不在热路径创建 Tess String/结构体，因此不触发插件桥接 Result 泄漏与宿主 ARC 边界泄漏。
+// 仅当请求匹配「路由表判定为 NotFound 且 method/path 为可安全内嵌的 ASCII」时走快路径；
+// 其余请求返回 0 交由既有 API 管线处理（保持原有行为与错误格式）。
+
+import std::string;
+
+fn byte_at(ptr: Int, index: Int) -> Int {
+    var value = 0;
+    unsafe {
+        value = load_u8(ptr + index);
+    };
+    return value;
+}
+
+fn put_byte(ptr: Int, index: Int, value: Int) -> Unit {
+    unsafe {
+        store_u8(ptr + index, value);
+    };
+    return;
+}
+
+fn lower_byte(b: Int) -> Int {
+    if (b >= 65 && b <= 90) {
+        return b + 32;
+    }
+    return b;
+}
+
+// ---- 原生字面量表（启动时初始化一次，热路径按偏移读取原生字节，零分配） ----
+
+const LIT_HEALTH_OFF: Int = 0;
+const LIT_HEALTH_LEN: Int = 6;
+const LIT_API_OFF: Int = 6;
+const LIT_API_LEN: Int = 3;
+const LIT_V1_OFF: Int = 9;
+const LIT_V1_LEN: Int = 2;
+const LIT_PACKAGES_OFF: Int = 11;
+const LIT_PACKAGES_LEN: Int = 8;
+const LIT_UPLOADS_OFF: Int = 19;
+const LIT_UPLOADS_LEN: Int = 7;
+const LIT_VERSIONS_OFF: Int = 26;
+const LIT_VERSIONS_LEN: Int = 8;
+const LIT_COMPLETE_OFF: Int = 34;
+const LIT_COMPLETE_LEN: Int = 8;
+const LIT_CHUNKS_OFF: Int = 42;
+const LIT_CHUNKS_LEN: Int = 6;
+const LIT_DOWNLOAD_OFF: Int = 48;
+const LIT_DOWNLOAD_LEN: Int = 8;
+const LIT_CONTENT_LENGTH_OFF: Int = 56;
+const LIT_CONTENT_LENGTH_LEN: Int = 14;
+const LIT_TRANSFER_ENCODING_OFF: Int = 70;
+const LIT_TRANSFER_ENCODING_LEN: Int = 17;
+const LIT_CHUNKED_OFF: Int = 87;
+const LIT_CHUNKED_LEN: Int = 7;
+pub const ROUTE_TABLE_BYTES: Int = 94;
+
+fn fill_literal(table: Int, off: Int, text: &String) -> Unit {
+    let body = text.to_string();
+    let n = body.len();
+    var i = 0;
+    while (i < n) {
+        put_byte(table, off + i, string::byte_at(body, i));
+        i += 1;
+    }
+    return;
+}
+
+/// 初始化原生字面量表（仅启动时调用一次）。
+pub fn init_route_table(table: Int) -> Unit {
+    let lit0 = "health";
+    let lit1 = "api";
+    let lit2 = "v1";
+    let lit3 = "packages";
+    let lit4 = "uploads";
+    let lit5 = "versions";
+    let lit6 = "complete";
+    let lit7 = "chunks";
+    let lit8 = "download";
+    let lit9 = "content-length";
+    let lit10 = "transfer-encoding";
+    let lit11 = "chunked";
+    fill_literal(table, LIT_HEALTH_OFF, &lit0);
+    fill_literal(table, LIT_API_OFF, &lit1);
+    fill_literal(table, LIT_V1_OFF, &lit2);
+    fill_literal(table, LIT_PACKAGES_OFF, &lit3);
+    fill_literal(table, LIT_UPLOADS_OFF, &lit4);
+    fill_literal(table, LIT_VERSIONS_OFF, &lit5);
+    fill_literal(table, LIT_COMPLETE_OFF, &lit6);
+    fill_literal(table, LIT_CHUNKS_OFF, &lit7);
+    fill_literal(table, LIT_DOWNLOAD_OFF, &lit8);
+    fill_literal(table, LIT_CONTENT_LENGTH_OFF, &lit9);
+    fill_literal(table, LIT_TRANSFER_ENCODING_OFF, &lit10);
+    fill_literal(table, LIT_CHUNKED_OFF, &lit11);
+    return;
+}
+
+fn range_equals(buf: Int, start: Int, len: Int, table: Int, off: Int, table_len: Int) -> Bool {
+    if (len != table_len) {
+        return false;
+    }
+    var i = 0;
+    while (i < len) {
+        if (byte_at(buf, start + i) != byte_at(table, off + i)) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn range_equals_ci(buf: Int, start: Int, len: Int, table: Int, off: Int, table_len: Int) -> Bool {
+    if (len != table_len) {
+        return false;
+    }
+    var i = 0;
+    while (i < len) {
+        if (lower_byte(byte_at(buf, start + i)) != lower_byte(byte_at(table, off + i))) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// ---- 请求帧扫描 ----
+
+/// 请求头结束位置（空行之后的下一个字节下标），未完整返回 -1。
+pub fn header_end(buf: Int, len: Int) -> Int {
+    var i = 0;
+    while (i + 3 < len) {
+        if (byte_at(buf, i) == 13 && byte_at(buf, i + 1) == 10 && byte_at(buf, i + 2) == 13 && byte_at(buf, i + 3) == 10) {
+            return i + 4;
+        }
+        i += 1;
+    }
+    var j = 0;
+    while (j + 1 < len) {
+        if (byte_at(buf, j) == 10 && byte_at(buf, j + 1) == 10) {
+            return j + 2;
+        }
+        j += 1;
+    }
+    return 0 - 1;
+}
+
+/// 解析 Content-Length 值（头部名不区分大小写）；缺失或非法返回 -1。
+fn content_length_value(buf: Int, head_end: Int, table: Int) -> Int {
+    var line = 0;
+    while (line < head_end) {
+        var eol = line;
+        while (eol < head_end && byte_at(buf, eol) != 10) {
+            eol += 1;
+        }
+        if (eol - line >= LIT_CONTENT_LENGTH_LEN + 1 && range_equals_ci(buf, line, LIT_CONTENT_LENGTH_LEN, table, LIT_CONTENT_LENGTH_OFF, LIT_CONTENT_LENGTH_LEN)) {
+            var c = line + LIT_CONTENT_LENGTH_LEN;
+            while (c < eol && (byte_at(buf, c) == 32 || byte_at(buf, c) == 9)) {
+                c += 1;
+            }
+            if (c < eol && byte_at(buf, c) == 58) {
+                c += 1;
+                while (c < eol && (byte_at(buf, c) == 32 || byte_at(buf, c) == 9)) {
+                    c += 1;
+                }
+                var value = 0;
+                var digits = 0;
+                var stop = false;
+                while (c < eol && !stop) {
+                    let ch = byte_at(buf, c);
+                    if (ch >= 48 && ch <= 57) {
+                        value = value * 10 + (ch - 48);
+                        digits += 1;
+                        if (digits > 12) {
+                            return 0 - 1;
+                        }
+                    } else if (ch == 13 || ch == 32 || ch == 9) {
+                        stop = true;
+                    } else {
+                        return 0 - 1;
+                    }
+                    c += 1;
+                }
+                if (digits > 0) {
+                    return value;
+                }
+            }
+        }
+        line = eol + 1;
+    }
+    return 0 - 1;
+}
+
+/// 是否包含 Transfer-Encoding: chunked。
+fn chunked_headers(buf: Int, head_end: Int, table: Int) -> Bool {
+    var line = 0;
+    while (line < head_end) {
+        var eol = line;
+        while (eol < head_end && byte_at(buf, eol) != 10) {
+            eol += 1;
+        }
+        if (eol - line >= LIT_TRANSFER_ENCODING_LEN + 1 && range_equals_ci(buf, line, LIT_TRANSFER_ENCODING_LEN, table, LIT_TRANSFER_ENCODING_OFF, LIT_TRANSFER_ENCODING_LEN)) {
+            var c = line + LIT_TRANSFER_ENCODING_LEN;
+            while (c < eol && (byte_at(buf, c) == 32 || byte_at(buf, c) == 9)) {
+                c += 1;
+            }
+            if (c < eol && byte_at(buf, c) == 58) {
+                var i = c + 1;
+                while (i + LIT_CHUNKED_LEN <= eol) {
+                    if (range_equals_ci(buf, i, LIT_CHUNKED_LEN, table, LIT_CHUNKED_OFF, LIT_CHUNKED_LEN)) {
+                        return true;
+                    }
+                    i += 1;
+                }
+            }
+        }
+        line = eol + 1;
+    }
+    return false;
+}
+
+fn hex_digit(b: Int) -> Int {
+    if (b >= 48 && b <= 57) {
+        return b - 48;
+    }
+    if (b >= 97 && b <= 102) {
+        return b - 87;
+    }
+    if (b >= 65 && b <= 70) {
+        return b - 55;
+    }
+    return 0 - 1;
+}
+
+/// 判定 chunked 请求体是否完整（畸形输入返回 true，交由 API 层报错）。
+fn chunked_complete(buf: Int, used: Int, head_end: Int) -> Bool {
+    var pos = head_end;
+    while (true) {
+        if (pos >= used) {
+            return false;
+        }
+        var eol = pos;
+        while (eol < used && byte_at(buf, eol) != 10) {
+            eol += 1;
+        }
+        if (eol >= used) {
+            return false;
+        }
+        var size = 0;
+        var digits = 0;
+        var i = pos;
+        var line_done = false;
+        while (i < eol && !line_done) {
+            let ch = byte_at(buf, i);
+            if (ch == 13 || ch == 59) {
+                line_done = true;
+            } else {
+                let d = hex_digit(ch);
+                if (d < 0) {
+                    if (ch == 32 || ch == 9) {
+                        line_done = true;
+                    } else {
+                        return true;
+                    }
+                } else {
+                    size = size * 16 + d;
+                    digits += 1;
+                }
+            }
+            i += 1;
+        }
+        if (digits == 0) {
+            return true;
+        }
+        let next = eol + 1;
+        if (size == 0) {
+            if (next >= used) {
+                return false;
+            }
+            if (byte_at(buf, next) == 13) {
+                return used >= next + 2;
+            }
+            if (byte_at(buf, next) == 10) {
+                return true;
+            }
+            var trailer_line = next;
+            while (trailer_line + 1 < used) {
+                if (byte_at(buf, trailer_line) == 13 && byte_at(buf, trailer_line + 1) == 10) {
+                    return true;
+                }
+                if (byte_at(buf, trailer_line) == 10 && byte_at(buf, trailer_line + 1) == 10) {
+                    return true;
+                }
+                trailer_line += 1;
+            }
+            return false;
+        }
+        let data_end = next + size;
+        if (data_end + 2 > used) {
+            return false;
+        }
+        if (!(byte_at(buf, data_end) == 13 && byte_at(buf, data_end + 1) == 10)) {
+            if (byte_at(buf, data_end) == 13) {
+                return false;
+            }
+            return true;
+        }
+        pos = data_end + 2;
+    }
+    return false;
+}
+
+/// 请求是否已经完整（头部 + 按 Content-Length/chunked 判定的正文）。
+pub fn request_complete(buf: Int, used: Int, table: Int) -> Bool {
+    let head_end = header_end(buf, used);
+    if (head_end <= 0) {
+        return false;
+    }
+    let cl = content_length_value(buf, head_end, table);
+    if (cl >= 0) {
+        return used >= head_end + cl;
+    }
+    if (chunked_headers(buf, head_end, table)) {
+        return chunked_complete(buf, used, head_end);
+    }
+    return true;
+}
+
+// ---- 热路径：NotFound 判定与零分配 404 响应 ----
+
+fn is_plain_byte(b: Int) -> Bool {
+    return b >= 0x20 && b <= 0x7E && b != 0x22 && b != 0x5C;
+}
+
+fn is_ws_byte(b: Int) -> Bool {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+fn uint_digits(value: Int) -> Int {
+    if (value < 10) {
+        return 1;
+    }
+    if (value < 100) {
+        return 2;
+    }
+    if (value < 1000) {
+        return 3;
+    }
+    if (value < 10000) {
+        return 4;
+    }
+    if (value < 100000) {
+        return 5;
+    }
+    return 6;
+}
+
+fn write_uint(buf: Int, pos: Int, value: Int) -> Int {
+    var divisor = 1;
+    let count = uint_digits(value);
+    var k = 1;
+    while (k < count) {
+        divisor = divisor * 10;
+        k += 1;
+    }
+    var at = pos;
+    var left = count;
+    var remaining = value;
+    while (left > 0) {
+        let d = remaining / divisor;
+        put_byte(buf, at, 48 + d);
+        remaining = remaining - d * divisor;
+        divisor = divisor / 10;
+        at += 1;
+        left -= 1;
+    }
+    return at;
+}
+
+/// 将字面量追加到原生缓冲（字面量为不可变静态串，不产生堆分配）。
+fn append_literal(buf: Int, pos: Int, text: String) -> Int {
+    let n = text.len();
+    var i = 0;
+    var at = pos;
+    while (i < n) {
+        put_byte(buf, at, string::byte_at(text, i));
+        at += 1;
+        i += 1;
+    }
+    return at;
+}
+
+/// 尝试以零分配方式响应 NotFound 请求。
+/// 返回写入 `resp` 的响应字节数（>0 表示已处理并可写出）；返回 0 表示交由既有 API 管线。
+pub fn try_fast_not_found(req: Int, req_len: Int, resp: Int, resp_cap: Int, table: Int, info: Int) -> Int {
+    // 1. 解析请求行：首行按空格分词取 method（第 0 token）与 target（第 1 token）。
+    var lf = 0;
+    while (lf < req_len && byte_at(req, lf) != 10) {
+        lf += 1;
+    }
+    if (lf >= req_len) {
+        return 0;
+    }
+    var s = 0;
+    var e = lf;
+    while (s < e && is_ws_byte(byte_at(req, s))) {
+        s += 1;
+    }
+    while (e > s && is_ws_byte(byte_at(req, e - 1))) {
+        e -= 1;
+    }
+    var method_start = 0;
+    var method_end = 0;
+    var method_found = false;
+    var target_start = 0;
+    var target_end = 0;
+    var target_found = false;
+    var token = 0;
+    var start = s;
+    var i = s;
+    while (i <= e) {
+        let is_sep = i == e || byte_at(req, i) == 32;
+        if (is_sep) {
+            if (token == 0) {
+                method_start = start;
+                method_end = i;
+                method_found = true;
+            } else if (token == 1) {
+                target_start = start;
+                target_end = i;
+                target_found = true;
+            }
+            token += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if (!method_found || !target_found || method_end <= method_start || target_end <= target_start) {
+        return 0;
+    }
+    // target 截断到 '?'；目标以 '?' 开头时 path 为 "/"（交回 API 层保持原语义）。
+    var path_start = target_start;
+    var path_end = target_end;
+    var q = target_start;
+    while (q < target_end && byte_at(req, q) != 63) {
+        q += 1;
+    }
+    if (q < target_end) {
+        if (q == target_start) {
+            return 0;
+        }
+        path_end = q;
+    }
+    if (path_end <= path_start || byte_at(req, path_start) != 47) {
+        return 0;
+    }
+    // 2. method / path 必须为可安全直接嵌入 JSON 的 ASCII；path 含 '%' 时交回 API 层。
+    var m = method_start;
+    while (m < method_end) {
+        if (!is_plain_byte(byte_at(req, m))) {
+            return 0;
+        }
+        m += 1;
+    }
+    let path_len = path_end - path_start;
+    var p = path_start;
+    while (p < path_end) {
+        let b = byte_at(req, p);
+        if (!is_plain_byte(b) || b == 37) {
+            return 0;
+        }
+        p += 1;
+    }
+    // 3. 路由判定（与 routes::match_route 一致）：仅当结果为 NotFound 时走快路径。
+    var known = false;
+    if (path_len > 1) {
+        var last_nonempty = 0 - 1;
+        var pending_empty = false;
+        var interior_empty = false;
+        var s0_health = false;
+        var s0_api = false;
+        var s1_v1 = false;
+        var s2_packages = false;
+        var s2_uploads = false;
+        var s4_versions = false;
+        var s4_complete = false;
+        var s4_chunks = false;
+        var s6_uploads = false;
+        var s6_download = false;
+        var seg_index = 0;
+        var pos = path_start + 1;
+        while (pos < path_end) {
+            let seg_start = pos;
+            while (pos < path_end && byte_at(req, pos) != 47) {
+                pos += 1;
+            }
+            let seg_len = pos - seg_start;
+            if (seg_len == 0) {
+                pending_empty = true;
+            } else {
+                if (pending_empty) {
+                    interior_empty = true;
+                }
+                pending_empty = false;
+                last_nonempty = seg_index;
+                if (seg_index == 0) {
+                    if (range_equals(req, seg_start, seg_len, table, LIT_HEALTH_OFF, LIT_HEALTH_LEN)) {
+                        s0_health = true;
+                    }
+                    if (range_equals(req, seg_start, seg_len, table, LIT_API_OFF, LIT_API_LEN)) {
+                        s0_api = true;
+                    }
+                } else if (seg_index == 1) {
+                    if (range_equals(req, seg_start, seg_len, table, LIT_V1_OFF, LIT_V1_LEN)) {
+                        s1_v1 = true;
+                    }
+                } else if (seg_index == 2) {
+                    if (range_equals(req, seg_start, seg_len, table, LIT_PACKAGES_OFF, LIT_PACKAGES_LEN)) {
+                        s2_packages = true;
+                    }
+                    if (range_equals(req, seg_start, seg_len, table, LIT_UPLOADS_OFF, LIT_UPLOADS_LEN)) {
+                        s2_uploads = true;
+                    }
+                } else if (seg_index == 4) {
+                    if (range_equals(req, seg_start, seg_len, table, LIT_VERSIONS_OFF, LIT_VERSIONS_LEN)) {
+                        s4_versions = true;
+                    }
+                    if (range_equals(req, seg_start, seg_len, table, LIT_COMPLETE_OFF, LIT_COMPLETE_LEN)) {
+                        s4_complete = true;
+                    }
+                    if (range_equals(req, seg_start, seg_len, table, LIT_CHUNKS_OFF, LIT_CHUNKS_LEN)) {
+                        s4_chunks = true;
+                    }
+                } else if (seg_index == 6) {
+                    if (range_equals(req, seg_start, seg_len, table, LIT_UPLOADS_OFF, LIT_UPLOADS_LEN)) {
+                        s6_uploads = true;
+                    }
+                    if (range_equals(req, seg_start, seg_len, table, LIT_DOWNLOAD_OFF, LIT_DOWNLOAD_LEN)) {
+                        s6_download = true;
+                    }
+                }
+            }
+            seg_index += 1;
+            if (pos < path_end && byte_at(req, pos) == 47) {
+                pos += 1;
+            }
+        }
+        if (last_nonempty < 0) {
+            interior_empty = true;
+        }
+        var count = last_nonempty + 1;
+        if (!interior_empty) {
+            if (count == 1 && s0_health) {
+                known = true;
+            } else if (count >= 3 && s0_api && s1_v1 && s2_packages) {
+                if (count == 3 || count == 4) {
+                    known = true;
+                } else if (count == 6 && s4_versions) {
+                    known = true;
+                } else if (count == 7 && s4_versions && (s6_uploads || s6_download)) {
+                    known = true;
+                }
+            } else if (count >= 4 && s0_api && s1_v1 && s2_uploads) {
+                if (count == 4) {
+                    known = true;
+                } else if (count == 5 && s4_complete) {
+                    known = true;
+                } else if (count == 6 && s4_chunks) {
+                    known = true;
+                }
+            }
+        }
+    }
+    if (known) {
+        return 0;
+    }
+    if (info != 0) {
+        unsafe {
+            store_i64(info, method_start);
+            store_i64(info + 8, method_end - method_start);
+            store_i64(info + 16, path_start);
+            store_i64(info + 24, path_len);
+        };
+    }
+    // 4. 构造 404 响应到原生缓冲（零 Tess 堆分配）。
+    let head_prefix = "HTTP/1.1 404 Not Found\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ";
+    let head_sep = "\r\nConnection: close\r\n\r\n";
+    let body_prefix = "{\"error\":{\"code\":\"not_found\",\"message\":\"no such endpoint: ";
+    let body_suffix = "\"}}";
+    let mlen = method_end - method_start;
+    let body_len = body_prefix.len() + mlen + 1 + path_len + body_suffix.len();
+    let total = head_prefix.len() + uint_digits(body_len) + head_sep.len() + body_len;
+    if (total > resp_cap) {
+        return 0;
+    }
+    var at = 0;
+    at = append_literal(resp, at, head_prefix);
+    at = write_uint(resp, at, body_len);
+    at = append_literal(resp, at, head_sep);
+    at = append_literal(resp, at, body_prefix);
+    var k = 0;
+    while (k < mlen) {
+        put_byte(resp, at, byte_at(req, method_start + k));
+        at += 1;
+        k += 1;
+    }
+    put_byte(resp, at, 32);
+    at += 1;
+    k = 0;
+    while (k < path_len) {
+        put_byte(resp, at, byte_at(req, path_start + k));
+        at += 1;
+        k += 1;
+    }
+    at = append_literal(resp, at, body_suffix);
+    return at;
+}
