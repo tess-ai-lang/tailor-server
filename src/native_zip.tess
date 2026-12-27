@@ -1,0 +1,902 @@
+// Tailor Server 原生 ZIP 读取与 DEFLATE 解码层（纯原生缓冲，无 Tess 堆对象）：
+// 查找中央目录条目、读取条目内容（STORED / DEFLATE）、校验长度与 CRC-32。
+// 错误消息写入调用方提供的原生状态 `err_st`，文本与 tess_zip 插件保持一致。
+//
+// DEFLATE 工作区（work，16384 字节）：
+//   +0    位读取器（pos/buf/count/data_ptr/data_len）
+//   +32   literal/length Huffman 表
+//   +2464 distance Huffman 表
+//   +4896 code-length Huffman 表
+//   +7328 literal/length 码长（288）
+//   +9632 distance 码长（32）
+//   +9888 code-length 码长（19）
+//   +10040 合并码长（320）
+//   +13568 临时 offsets（16）
+//   +13696 临时 next（16）
+
+import std::string;
+import "native_buf.tess" as buf;
+import "native_validate.tess" as validate;
+
+const SIGNATURE_LOCAL: Int = 0x04034B50;
+const SIGNATURE_CENTRAL: Int = 0x02014B50;
+const SIGNATURE_EOCD: Int = 0x06054B50;
+const SIGNATURE_ZIP64_LOCATOR: Int = 0x07064B70;
+const SIGNATURE_ZIP64_EOCD: Int = 0x06064B50;
+
+const METHOD_STORE: Int = 0;
+const METHOD_DEFLATE: Int = 8;
+
+const W_BR: Int = 0;
+const W_LIT_TREE: Int = 64;
+const W_DIST_TREE: Int = 2496;
+const W_CL_TREE: Int = 4928;
+const W_LIT_LENS: Int = 7360;
+const W_DIST_LENS: Int = 9664;
+const W_CL_LENS: Int = 9920;
+const W_ALL_LENS: Int = 10072;
+const W_OFFSETS: Int = 13600;
+const W_NEXT: Int = 13728;
+const TREE_COUNTS_OFF: Int = 0;
+const TREE_SYMBOLS_OFF: Int = 128;
+
+fn read_u16(ptr: Int, off: Int) -> Int {
+    return buf::byte_at(ptr, off) | (buf::byte_at(ptr, off + 1) << 8);
+}
+
+fn read_u32(ptr: Int, off: Int) -> Int {
+    return buf::byte_at(ptr, off) | (buf::byte_at(ptr, off + 1) << 8) | (buf::byte_at(ptr, off + 2) << 16) | (buf::byte_at(ptr, off + 3) << 24);
+}
+
+fn read_u64(ptr: Int, off: Int) -> Int {
+    let lo = read_u32(ptr, off);
+    let hi = read_u32(ptr, off + 4);
+    if (hi > 0x3FFFFFFF) {
+        return 0 - 1;
+    }
+    return lo + hi * 4294967296;
+}
+
+fn err_lit(err_st: Int, text: String) -> Bool {
+    return buf::state_put_lit(err_st, text);
+}
+
+fn err_uint(err_st: Int, value: Int) -> Bool {
+    return buf::state_put_uint(err_st, value);
+}
+
+fn err_name(err_st: Int, name: String) -> Bool {
+    if (!buf::state_put_lit(err_st, ": ")) {
+        return false;
+    }
+    return buf::state_put_lit(err_st, name);
+}
+
+fn find_eocd(src: Int, src_len: Int) -> Int {
+    if (src_len < 22) {
+        return 0 - 1;
+    }
+    var start = src_len - 22 - 65535;
+    if (start < 0) {
+        start = 0;
+    }
+    var fallback = 0 - 1;
+    var i = src_len - 22;
+    while (i >= start) {
+        if (read_u32(src, i) == SIGNATURE_EOCD) {
+            let comment_len = read_u16(src, i + 20);
+            if (comment_len >= 0 && i + 22 + comment_len == src_len) {
+                return i;
+            }
+            if (fallback < 0) {
+                fallback = i;
+            }
+        }
+        i -= 1;
+    }
+    return fallback;
+}
+
+/// 在 ZIP 中央目录中查找条目。成功返回 true 并写入 out（+0 found，+8 method，+16 flags，
+/// +24 crc32，+32 compressed_size，+40 uncompressed_size，+48 local_offset）；
+/// 归档结构非法返回 false，错误消息写入 err_st。
+pub fn locate(src: Int, src_len: Int, name: String, out: Int, err_st: Int) -> Bool {
+    buf::state_reset(err_st);
+    buf::cell_set(out, 0, 0);
+    if (src_len < 22) {
+        err_lit(err_st, "invalid archive: archive is too small");
+        return false;
+    }
+    let eocd = find_eocd(src, src_len);
+    if (eocd < 0) {
+        err_lit(err_st, "invalid archive: missing end of central directory record");
+        return false;
+    }
+    let disk = read_u16(src, eocd + 4);
+    let cd_disk = read_u16(src, eocd + 6);
+    if (disk != 0 || cd_disk != 0) {
+        err_lit(err_st, "invalid archive: multi-disk archives are not supported");
+        return false;
+    }
+    var entries_total = read_u16(src, eocd + 10);
+    var cd_size = read_u32(src, eocd + 12);
+    var cd_offset = read_u32(src, eocd + 16);
+    var saturated = entries_total == 0xFFFF || cd_size == 0xFFFFFFFF || cd_offset == 0xFFFFFFFF;
+    let loc_off = eocd - 20;
+    var has_locator = false;
+    if (loc_off >= 0 && read_u32(src, loc_off) == SIGNATURE_ZIP64_LOCATOR) {
+        has_locator = true;
+    }
+    if (has_locator) {
+        let z_off = read_u64(src, loc_off + 8);
+        if (z_off < 0 || z_off + 56 > src_len) {
+            err_lit(err_st, "invalid archive: ZIP64 end of central directory offset out of range");
+            return false;
+        }
+        if (read_u32(src, z_off) != SIGNATURE_ZIP64_EOCD) {
+            err_lit(err_st, "invalid archive: invalid ZIP64 end of central directory signature");
+            return false;
+        }
+        if (read_u32(src, z_off + 16) != 0 || read_u32(src, z_off + 20) != 0) {
+            err_lit(err_st, "invalid archive: multi-disk archives are not supported");
+            return false;
+        }
+        entries_total = read_u64(src, z_off + 32);
+        cd_size = read_u64(src, z_off + 40);
+        cd_offset = read_u64(src, z_off + 48);
+    } else if (saturated) {
+        err_lit(err_st, "invalid archive: missing ZIP64 end of central directory locator");
+        return false;
+    }
+    if (entries_total < 0 || cd_offset < 0 || cd_size < 0 || cd_offset + cd_size > src_len) {
+        err_lit(err_st, "invalid archive: central directory is out of range");
+        return false;
+    }
+    var cursor = cd_offset;
+    let cd_end = cd_offset + cd_size;
+    var index = 0;
+    while (index < entries_total) {
+        if (cursor + 46 > cd_end) {
+            err_lit(err_st, "invalid archive: truncated central directory");
+            return false;
+        }
+        if (read_u32(src, cursor) != SIGNATURE_CENTRAL) {
+            err_lit(err_st, "invalid archive: bad central directory record signature");
+            return false;
+        }
+        let flags = read_u16(src, cursor + 8);
+        let method = read_u16(src, cursor + 10);
+        let crc_val = read_u32(src, cursor + 16);
+        var csize = read_u32(src, cursor + 20);
+        var usize = read_u32(src, cursor + 24);
+        let name_len = read_u16(src, cursor + 28);
+        let extra_len = read_u16(src, cursor + 30);
+        let comment_len = read_u16(src, cursor + 32);
+        let disk_start = read_u16(src, cursor + 34);
+        var local_offset = read_u32(src, cursor + 42);
+        let record_end = cursor + 46 + name_len + extra_len + comment_len;
+        if (record_end > cd_end) {
+            err_lit(err_st, "invalid archive: central directory record out of range");
+            return false;
+        }
+        let name_start = cursor + 46;
+        if (usize == 0xFFFFFFFF || csize == 0xFFFFFFFF || local_offset == 0xFFFFFFFF) {
+            // ZIP64 扩展字段解析（简化版：按需读取 8 字节字段）。
+            var p = name_start + name_len;
+            let extra_end = p + extra_len;
+            var found_extra = false;
+            while (p + 4 <= extra_end && !found_extra) {
+                let eid = read_u16(src, p);
+                let esz = read_u16(src, p + 2);
+                if (p + 4 + esz > extra_end) {
+                    break;
+                }
+                if (eid == 1) {
+                    var q = p + 4;
+                    let q_end = p + 4 + esz;
+                    if (usize == 0xFFFFFFFF) {
+                        if (q + 8 > q_end) {
+                            err_lit(err_st, "invalid archive: truncated ZIP64 extra field");
+                            return false;
+                        }
+                        usize = read_u64(src, q);
+                        q += 8;
+                    }
+                    if (csize == 0xFFFFFFFF) {
+                        if (q + 8 > q_end) {
+                            err_lit(err_st, "invalid archive: truncated ZIP64 extra field");
+                            return false;
+                        }
+                        csize = read_u64(src, q);
+                        q += 8;
+                    }
+                    if (local_offset == 0xFFFFFFFF) {
+                        if (q + 8 > q_end) {
+                            err_lit(err_st, "invalid archive: truncated ZIP64 extra field");
+                            return false;
+                        }
+                        local_offset = read_u64(src, q);
+                        q += 8;
+                    }
+                    found_extra = true;
+                } else {
+                    p += 4 + esz;
+                }
+            }
+            if (!found_extra) {
+                err_lit(err_st, "invalid archive: missing ZIP64 extra field");
+                return false;
+            }
+        }
+        if (disk_start != 0) {
+            err_lit(err_st, "invalid archive: multi-disk archives are not supported");
+            return false;
+        }
+        if (usize < 0 || csize < 0 || local_offset < 0) {
+            err_lit(err_st, "invalid archive: invalid entry sizes");
+            return false;
+        }
+        if (local_offset + 30 > src_len) {
+            err_lit(err_st, "invalid archive: local header offset out of range");
+            return false;
+        }
+        if (buf::range_eq_lit(src, name_start, name_len, name)) {
+            buf::cell_set(out, 0, 1);
+            buf::cell_set(out, 8, method);
+            buf::cell_set(out, 16, flags);
+            buf::cell_set(out, 24, crc_val);
+            buf::cell_set(out, 32, csize);
+            buf::cell_set(out, 40, usize);
+            buf::cell_set(out, 48, local_offset);
+        }
+        cursor = record_end;
+        index += 1;
+    }
+    return true;
+}
+
+// ---- DEFLATE ----
+
+fn br_init(br: Int, data: Int, data_len: Int) -> Unit {
+    buf::cell_set(br, 0, 0);
+    buf::cell_set(br, 8, 0);
+    buf::cell_set(br, 16, 0);
+    buf::cell_set(br, 24, data);
+    buf::cell_set(br, 32, data_len);
+    return;
+}
+
+fn br_read_bits(br: Int, n: Int) -> Int {
+    var count = buf::cell_get(br, 16);
+    var bits = buf::cell_get(br, 8);
+    var pos = buf::cell_get(br, 0);
+    let data = buf::cell_get(br, 24);
+    let data_len = buf::cell_get(br, 32);
+    while (count < n) {
+        if (pos >= data_len) {
+            buf::cell_set(br, 0, pos);
+            buf::cell_set(br, 8, bits);
+            buf::cell_set(br, 16, count);
+            return 0 - 1;
+        }
+        let b = buf::byte_at(data, pos);
+        bits = bits | (b << count);
+        pos += 1;
+        count += 8;
+    }
+    let mask = (1 << n) - 1;
+    let value = bits & mask;
+    bits = bits >> n;
+    count -= n;
+    buf::cell_set(br, 0, pos);
+    buf::cell_set(br, 8, bits);
+    buf::cell_set(br, 16, count);
+    return value;
+}
+
+fn br_align(br: Int) -> Unit {
+    buf::cell_set(br, 8, 0);
+    buf::cell_set(br, 16, 0);
+    return;
+}
+
+fn br_read_raw(br: Int) -> Int {
+    let pos = buf::cell_get(br, 0);
+    let data_len = buf::cell_get(br, 32);
+    if (pos >= data_len) {
+        return 0 - 1;
+    }
+    let value = buf::byte_at(buf::cell_get(br, 24), pos);
+    buf::cell_set(br, 0, pos + 1);
+    return value;
+}
+
+fn tree_counts(tree: Int, len: Int) -> Int {
+    return buf::cell_get(tree, TREE_COUNTS_OFF + len * 8);
+}
+
+fn tree_set_count(tree: Int, len: Int, value: Int) -> Unit {
+    buf::cell_set(tree, TREE_COUNTS_OFF + len * 8, value);
+    return;
+}
+
+fn tree_symbol(tree: Int, index: Int) -> Int {
+    return buf::cell_get(tree, TREE_SYMBOLS_OFF + index * 8);
+}
+
+fn tree_set_symbol(tree: Int, index: Int, value: Int) -> Unit {
+    buf::cell_set(tree, TREE_SYMBOLS_OFF + index * 8, value);
+    return;
+}
+
+fn tree_set_total(tree: Int, value: Int) -> Unit {
+    buf::cell_set(tree, 0, value);
+    return;
+}
+
+fn tree_total(tree: Int) -> Int {
+    return buf::cell_get(tree, 0);
+}
+
+fn build_huffman(work: Int, tree: Int, lens: Int, lens_count: Int) -> Bool {
+    var k = 0;
+    while (k < 16) {
+        tree_set_count(tree, k, 0);
+        k += 1;
+    }
+    tree_set_total(tree, 0);
+    var i = 0;
+    while (i < lens_count) {
+        let len = buf::cell_get(lens, i * 8);
+        if (len < 0 || len > 15) {
+            return false;
+        }
+        if (len > 0) {
+            tree_set_count(tree, len, tree_counts(tree, len) + 1);
+        }
+        i += 1;
+    }
+    var left = 1;
+    var bits = 1;
+    while (bits <= 15) {
+        left = left * 2 - tree_counts(tree, bits);
+        if (left < 0) {
+            return false;
+        }
+        bits += 1;
+    }
+    var sum = 0;
+    bits = 1;
+    while (bits <= 15) {
+        buf::cell_set(work + W_OFFSETS, bits * 8, sum);
+        buf::cell_set(work + W_NEXT, bits * 8, sum);
+        sum += tree_counts(tree, bits);
+        bits += 1;
+    }
+    tree_set_total(tree, sum);
+    i = 0;
+    while (i < lens_count) {
+        let len = buf::cell_get(lens, i * 8);
+        if (len > 0) {
+            let at = buf::cell_get(work + W_NEXT, len * 8);
+            if (at < 0 || at >= sum) {
+                return false;
+            }
+            tree_set_symbol(tree, at, i);
+            buf::cell_set(work + W_NEXT, len * 8, at + 1);
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn decode_symbol(br: Int, tree: Int) -> Int {
+    var code = 0;
+    var first = 0;
+    var index = 0;
+    var len = 1;
+    while (len <= 15) {
+        let bit = br_read_bits(br, 1);
+        if (bit < 0) {
+            return 0 - 1;
+        }
+        code = code | bit;
+        let count = tree_counts(tree, len);
+        if (code - count < first) {
+            let at = index + (code - first);
+            if (at < 0 || at >= tree_total(tree)) {
+                return 0 - 1;
+            }
+            return tree_symbol(tree, at);
+        }
+        index += count;
+        first = first + count;
+        first = first << 1;
+        code = code << 1;
+        len += 1;
+    }
+    return 0 - 1;
+}
+
+fn length_base(code: Int) -> Int {
+    if (code < 8) {
+        return 3 + code;
+    }
+    if (code < 12) {
+        return 11 + (code - 8) * 2;
+    }
+    if (code < 16) {
+        return 19 + (code - 12) * 4;
+    }
+    if (code < 20) {
+        return 35 + (code - 16) * 8;
+    }
+    if (code < 24) {
+        return 67 + (code - 20) * 16;
+    }
+    if (code < 28) {
+        return 131 + (code - 24) * 32;
+    }
+    return 258;
+}
+
+fn length_extra(code: Int) -> Int {
+    if (code == 28) {
+        return 0;
+    }
+    if (code < 8) {
+        return 0;
+    }
+    return (code - 4) / 4;
+}
+
+fn dist_base(code: Int) -> Int {
+    if (code < 4) {
+        return 1 + code;
+    }
+    if (code < 6) {
+        return 5 + (code - 4) * 2;
+    }
+    if (code < 8) {
+        return 9 + (code - 6) * 4;
+    }
+    if (code < 10) {
+        return 17 + (code - 8) * 8;
+    }
+    if (code < 12) {
+        return 33 + (code - 10) * 16;
+    }
+    if (code < 14) {
+        return 65 + (code - 12) * 32;
+    }
+    if (code < 16) {
+        return 129 + (code - 14) * 64;
+    }
+    if (code < 18) {
+        return 257 + (code - 16) * 128;
+    }
+    if (code < 20) {
+        return 513 + (code - 18) * 256;
+    }
+    if (code < 22) {
+        return 1025 + (code - 20) * 512;
+    }
+    if (code < 24) {
+        return 2049 + (code - 22) * 1024;
+    }
+    if (code < 26) {
+        return 4097 + (code - 24) * 2048;
+    }
+    if (code < 28) {
+        return 8193 + (code - 26) * 4096;
+    }
+    if (code < 30) {
+        return 16385 + (code - 28) * 8192;
+    }
+    return 24577;
+}
+
+fn dist_extra(code: Int) -> Int {
+    if (code < 4) {
+        return 0;
+    }
+    return (code - 2) / 2;
+}
+
+fn cl_order(index: Int) -> Int {
+    if (index == 0) {
+        return 16;
+    }
+    if (index == 1) {
+        return 17;
+    }
+    if (index == 2) {
+        return 18;
+    }
+    if (index == 3) {
+        return 0;
+    }
+    if (index == 4) {
+        return 8;
+    }
+    if (index == 5) {
+        return 7;
+    }
+    if (index == 6) {
+        return 9;
+    }
+    if (index == 7) {
+        return 6;
+    }
+    if (index == 8) {
+        return 10;
+    }
+    if (index == 9) {
+        return 5;
+    }
+    if (index == 10) {
+        return 11;
+    }
+    if (index == 11) {
+        return 4;
+    }
+    if (index == 12) {
+        return 12;
+    }
+    if (index == 13) {
+        return 3;
+    }
+    if (index == 14) {
+        return 13;
+    }
+    if (index == 15) {
+        return 2;
+    }
+    if (index == 16) {
+        return 14;
+    }
+    if (index == 17) {
+        return 1;
+    }
+    return 15;
+}
+
+fn set_len(work: Int, base_off: Int, index: Int, value: Int) -> Unit {
+    buf::cell_set(work + base_off, index * 8, value);
+    return;
+}
+
+fn get_len(work: Int, base_off: Int, index: Int) -> Int {
+    return buf::cell_get(work + base_off, index * 8);
+}
+
+fn fill_fixed_tables(work: Int) -> Unit {
+    var i = 0;
+    while (i < 288) {
+        var l = 8;
+        if (i < 144) {
+            l = 8;
+        } else if (i < 256) {
+            l = 9;
+        } else if (i < 280) {
+            l = 7;
+        } else {
+            l = 8;
+        }
+        set_len(work, W_LIT_LENS, i, l);
+        i += 1;
+    }
+    i = 0;
+    while (i < 32) {
+        set_len(work, W_DIST_LENS, i, 5);
+        i += 1;
+    }
+    return;
+}
+
+/// 原始 DEFLATE 解码到 out 状态；失败返回 false。
+fn inflate_raw(src: Int, src_len: Int, out: Int, limit: Int, work: Int) -> Bool {
+    buf::state_reset(out);
+    let br = work + W_BR;
+    br_init(br, src, src_len);
+    var done = false;
+    while (!done) {
+        let bfinal = br_read_bits(br, 1);
+        let btype = br_read_bits(br, 2);
+        if (bfinal < 0 || btype < 0) {
+            return false;
+        }
+        if (btype == 0) {
+            br_align(br);
+            let len_lo = br_read_raw(br);
+            let len_hi = br_read_raw(br);
+            let nlen_lo = br_read_raw(br);
+            let nlen_hi = br_read_raw(br);
+            if (len_lo < 0 || len_hi < 0 || nlen_lo < 0 || nlen_hi < 0) {
+                return false;
+            }
+            let block_len = len_lo | (len_hi << 8);
+            let nlen = nlen_lo | (nlen_hi << 8);
+            if ((block_len ^ 0xFFFF) != nlen) {
+                return false;
+            }
+            var j = 0;
+            while (j < block_len) {
+                let b = br_read_raw(br);
+                if (b < 0) {
+                    return false;
+                }
+                if (limit >= 0 && buf::state_len(out) >= limit) {
+                    return false;
+                }
+                if (!buf::state_put_u8(out, b)) {
+                    return false;
+                }
+                j += 1;
+            }
+        } else if (btype == 1 || btype == 2) {
+            var lit_n = 288;
+            var dist_n = 32;
+            if (btype == 1) {
+                fill_fixed_tables(work);
+            } else {
+                let hlit_bits = br_read_bits(br, 5);
+                let hdist_bits = br_read_bits(br, 5);
+                let hclen_bits = br_read_bits(br, 4);
+                if (hlit_bits < 0 || hdist_bits < 0 || hclen_bits < 0) {
+                    return false;
+                }
+                let hlit = hlit_bits + 257;
+                let hdist = hdist_bits + 1;
+                let hclen = hclen_bits + 4;
+                if (hlit > 286 || hdist > 32) {
+                    return false;
+                }
+                var z = 0;
+                while (z < 19) {
+                    set_len(work, W_CL_LENS, z, 0);
+                    z += 1;
+                }
+                var ci = 0;
+                while (ci < hclen) {
+                    let v = br_read_bits(br, 3);
+                    if (v < 0) {
+                        return false;
+                    }
+                    set_len(work, W_CL_LENS, cl_order(ci), v);
+                    ci += 1;
+                }
+                let cl_tree = work + W_CL_TREE;
+                if (!build_huffman(work, cl_tree, work + W_CL_LENS, 19)) {
+                    return false;
+                }
+                let total = hlit + hdist;
+                var filled = 0;
+                while (filled < total) {
+                    let sym = decode_symbol(br, cl_tree);
+                    if (sym < 0) {
+                        return false;
+                    }
+                    if (sym < 16) {
+                        set_len(work, W_ALL_LENS, filled, sym);
+                        filled += 1;
+                    } else if (sym == 16) {
+                        if (filled == 0) {
+                            return false;
+                        }
+                        let r = br_read_bits(br, 2);
+                        if (r < 0) {
+                            return false;
+                        }
+                        let prev = get_len(work, W_ALL_LENS, filled - 1);
+                        var cnt = r + 3;
+                        while (cnt > 0) {
+                            if (filled >= total) {
+                                return false;
+                            }
+                            set_len(work, W_ALL_LENS, filled, prev);
+                            filled += 1;
+                            cnt -= 1;
+                        }
+                    } else if (sym == 17) {
+                        let r = br_read_bits(br, 3);
+                        if (r < 0) {
+                            return false;
+                        }
+                        var cnt = r + 3;
+                        while (cnt > 0) {
+                            if (filled >= total) {
+                                return false;
+                            }
+                            set_len(work, W_ALL_LENS, filled, 0);
+                            filled += 1;
+                            cnt -= 1;
+                        }
+                    } else if (sym == 18) {
+                        let r = br_read_bits(br, 7);
+                        if (r < 0) {
+                            return false;
+                        }
+                        var cnt = r + 11;
+                        while (cnt > 0) {
+                            if (filled >= total) {
+                                return false;
+                            }
+                            set_len(work, W_ALL_LENS, filled, 0);
+                            filled += 1;
+                            cnt -= 1;
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+                var li = 0;
+                while (li < hlit) {
+                    set_len(work, W_LIT_LENS, li, get_len(work, W_ALL_LENS, li));
+                    li += 1;
+                }
+                while (li < 288) {
+                    set_len(work, W_LIT_LENS, li, 0);
+                    li += 1;
+                }
+                var di = 0;
+                while (di < hdist) {
+                    set_len(work, W_DIST_LENS, di, get_len(work, W_ALL_LENS, hlit + di));
+                    di += 1;
+                }
+                while (di < 32) {
+                    set_len(work, W_DIST_LENS, di, 0);
+                    di += 1;
+                }
+                lit_n = hlit;
+                dist_n = hdist;
+            }
+            let lit_tree = work + W_LIT_TREE;
+            let dist_tree = work + W_DIST_TREE;
+            if (!build_huffman(work, lit_tree, work + W_LIT_LENS, lit_n)) {
+                return false;
+            }
+            if (!build_huffman(work, dist_tree, work + W_DIST_LENS, dist_n)) {
+                return false;
+            }
+            var block_done = false;
+            while (!block_done) {
+                let sym = decode_symbol(br, lit_tree);
+                if (sym < 0) {
+                    return false;
+                }
+                if (sym < 256) {
+                    if (limit >= 0 && buf::state_len(out) >= limit) {
+                        return false;
+                    }
+                    if (!buf::state_put_u8(out, sym)) {
+                        return false;
+                    }
+                } else if (sym == 256) {
+                    block_done = true;
+                } else if (sym <= 285) {
+                    let lcode = sym - 257;
+                    let lbits = length_extra(lcode);
+                    var lextra = 0;
+                    if (lbits > 0) {
+                        let lv = br_read_bits(br, lbits);
+                        if (lv < 0) {
+                            return false;
+                        }
+                        lextra = lv;
+                    }
+                    let match_len = length_base(lcode) + lextra;
+                    let dsym = decode_symbol(br, dist_tree);
+                    if (dsym < 0 || dsym > 29) {
+                        return false;
+                    }
+                    let dbits = dist_extra(dsym);
+                    var dextra = 0;
+                    if (dbits > 0) {
+                        let dv = br_read_bits(br, dbits);
+                        if (dv < 0) {
+                            return false;
+                        }
+                        dextra = dv;
+                    }
+                    let distance = dist_base(dsym) + dextra;
+                    if (distance <= 0 || distance > buf::state_len(out)) {
+                        return false;
+                    }
+                    var c = 0;
+                    while (c < match_len) {
+                        if (limit >= 0 && buf::state_len(out) >= limit) {
+                            return false;
+                        }
+                        let src_pos = buf::state_len(out) - distance;
+                        let copied = buf::byte_at(buf::state_data(out), src_pos);
+                        if (!buf::state_put_u8(out, copied)) {
+                            return false;
+                        }
+                        c += 1;
+                    }
+                } else {
+                    return false;
+                }
+            }
+        } else {
+            return false;
+        }
+        if (bfinal == 1) {
+            done = true;
+        }
+    }
+    return true;
+}
+
+/// 读取 `locate` 找到的条目内容到 out 状态（校验长度与 CRC-32）。
+/// entry 为 locate 写入的单元；err_st 为错误消息状态。
+pub fn read_entry(src: Int, src_len: Int, entry: Int, name: String, out: Int, work: Int, crc_table: Int, err_st: Int) -> Bool {
+    buf::state_reset(err_st);
+    let flags = buf::cell_get(entry, 16);
+    if ((flags & 1) != 0) {
+        err_lit(err_st, "encrypted entry");
+        err_name(err_st, name);
+        return false;
+    }
+    let method = buf::cell_get(entry, 8);
+    if (method != METHOD_STORE && method != METHOD_DEFLATE) {
+        err_lit(err_st, "unsupported method: compression method ");
+        err_uint(err_st, method);
+        err_name(err_st, name);
+        return false;
+    }
+    let local_offset = buf::cell_get(entry, 48);
+    if (local_offset < 0 || local_offset + 30 > src_len) {
+        err_lit(err_st, "invalid archive: local header out of range");
+        err_name(err_st, name);
+        return false;
+    }
+    if (read_u32(src, local_offset) != SIGNATURE_LOCAL) {
+        err_lit(err_st, "invalid archive: bad local file header signature");
+        err_name(err_st, name);
+        return false;
+    }
+    let name_len = read_u16(src, local_offset + 26);
+    let extra_len = read_u16(src, local_offset + 28);
+    let data_start = local_offset + 30 + name_len + extra_len;
+    let csize = buf::cell_get(entry, 32);
+    let usize = buf::cell_get(entry, 40);
+    if (data_start < 0 || data_start + csize > src_len) {
+        err_lit(err_st, "invalid archive: entry data out of range");
+        err_name(err_st, name);
+        return false;
+    }
+    buf::state_reset(out);
+    if (method == METHOD_STORE) {
+        if (csize != usize) {
+            err_lit(err_st, "corrupt data: stored entry size mismatch");
+            err_name(err_st, name);
+            return false;
+        }
+        if (!buf::state_put_bytes(out, src + data_start, csize)) {
+            err_lit(err_st, "corrupt data: out of memory");
+            return false;
+        }
+    } else {
+        if (!inflate_raw(src + data_start, csize, out, usize, work)) {
+            err_lit(err_st, "corrupt data: invalid deflate stream [");
+            err_lit(err_st, name);
+            err_lit(err_st, "]");
+            return false;
+        }
+        if (buf::state_len(out) != usize) {
+            err_lit(err_st, "corrupt data: uncompressed size mismatch");
+            err_name(err_st, name);
+            return false;
+        }
+    }
+    let actual = validate::crc32_bytes(buf::state_data(out), buf::state_len(out), crc_table);
+    let expected = buf::cell_get(entry, 24) & 0xFFFFFFFF;
+    if (actual != expected) {
+        err_lit(err_st, "corrupt data: crc32 mismatch");
+        err_name(err_st, name);
+        return false;
+    }
+    return true;
+}

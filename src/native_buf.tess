@@ -1,0 +1,596 @@
+// Tailor Server 原生基础工具层：原生内存状态缓冲（可增长、可复用）、字节扫描、
+// JSON 字符串转义输出、数字解析/格式化。全部接口只交换 Int 地址与长度，
+// 不创建 Tess String/数组/结构体，供 native_fs / native_json / native_zip / native_api 复用。
+//
+// 状态块（state）布局（32 字节，调用方以原生内存提供）：
+//   +0  data_ptr（Int，数据缓冲地址）
+//   +8  cap（Int，缓冲容量）
+//   +16 len（Int，当前写入长度）
+//   +24 owned（Int，1 表示由本状态分配、可增长/释放）
+
+import std::string;
+import "native_net.tess" as native_net;
+
+fn load_i64_at(ptr: Int, off: Int) -> Int {
+    var value = 0;
+    unsafe {
+        value = load_i64(ptr + off);
+    };
+    return value;
+}
+
+fn store_i64_at(ptr: Int, off: Int, value: Int) -> Unit {
+    unsafe {
+        store_i64(ptr + off, value);
+    };
+    return;
+}
+
+/// 读取原生缓冲中的单个字节。
+pub fn byte_at(ptr: Int, index: Int) -> Int {
+    var value = 0;
+    unsafe {
+        value = load_u8(ptr + index);
+    };
+    return value;
+}
+
+/// 写入原生缓冲中的单个字节。
+pub fn put_u8(ptr: Int, index: Int, value: Int) -> Unit {
+    unsafe {
+        store_u8(ptr + index, value);
+    };
+    return;
+}
+
+/// 读取原生缓冲中的 Int（8 字节对齐偏移由调用方保证）。
+pub fn cell_get(ptr: Int, off: Int) -> Int {
+    return load_i64_at(ptr, off);
+}
+
+/// 写入原生缓冲中的 Int。
+pub fn cell_set(ptr: Int, off: Int, value: Int) -> Unit {
+    store_i64_at(ptr, off, value);
+    return;
+}
+
+/// 原生字节复制（区段不重叠由调用方保证）。
+pub fn bytes_copy(dst: Int, src: Int, len: Int) -> Unit {
+    var i = 0;
+    while (i < len) {
+        put_u8(dst, i, byte_at(src, i));
+        i += 1;
+    }
+    return;
+}
+
+/// 按字节比较两个原生区段是否相等。
+pub fn bytes_equal(a: Int, b: Int, len: Int) -> Bool {
+    var i = 0;
+    while (i < len) {
+        if (byte_at(a, i) != byte_at(b, i)) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn lower_ascii(b: Int) -> Int {
+    if (b >= 65 && b <= 90) {
+        return b + 32;
+    }
+    return b;
+}
+
+/// ASCII 忽略大小写比较两个原生区段。
+pub fn bytes_equal_ci(a: Int, a_off: Int, b: Int, b_off: Int, len: Int) -> Bool {
+    var i = 0;
+    while (i < len) {
+        if (lower_ascii(byte_at(a, a_off + i)) != lower_ascii(byte_at(b, b_off + i))) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// 原生区段与字面量比较（大小写敏感）。
+pub fn range_eq_lit(ptr: Int, start: Int, len: Int, text: String) -> Bool {
+    if (len != text.len()) {
+        return false;
+    }
+    var i = 0;
+    while (i < len) {
+        if (byte_at(ptr, start + i) != string::byte_at(text, i)) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// 原生区段与字面量比较（ASCII 忽略大小写）。
+pub fn range_eq_lit_ci(ptr: Int, start: Int, text: String) -> Bool {
+    let len = text.len();
+    var i = 0;
+    while (i < len) {
+        if (lower_ascii(byte_at(ptr, start + i)) != lower_ascii(string::byte_at(text, i))) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// 原生区段是否包含指定字面量子串（ASCII 忽略大小写）。
+pub fn range_contains_lit_ci(ptr: Int, start: Int, len: Int, text: String) -> Bool {
+    let nlen = text.len();
+    if (nlen == 0) {
+        return true;
+    }
+    if (nlen > len) {
+        return false;
+    }
+    let limit = len - nlen;
+    var i = 0;
+    while (i <= limit) {
+        var matched = true;
+        var j = 0;
+        while (j < nlen && matched) {
+            if (lower_ascii(byte_at(ptr, start + i + j)) != lower_ascii(string::byte_at(text, j))) {
+                matched = false;
+            }
+            j += 1;
+        }
+        if (matched) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// ASCII 忽略大小写的子串判断（空 needle 视为命中）。
+pub fn contains_ignore_case(hay: Int, hay_len: Int, needle: Int, needle_len: Int) -> Bool {
+    if (needle_len == 0) {
+        return true;
+    }
+    if (needle_len > hay_len) {
+        return false;
+    }
+    var i = 0;
+    let limit = hay_len - needle_len;
+    while (i <= limit) {
+        var matched = true;
+        var j = 0;
+        while (j < needle_len && matched) {
+            if (lower_ascii(byte_at(hay, i + j)) != lower_ascii(byte_at(needle, j))) {
+                matched = false;
+            }
+            j += 1;
+        }
+        if (matched) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn is_ws_byte(b: Int) -> Bool {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+/// 去掉区段两端空白（空格/TAB/CR/LF），返回 [start, end] 通过 out 单元写出（+0 start，+8 end）。
+pub fn trim_range(ptr: Int, start: Int, end: Int, out: Int) -> Unit {
+    var s = start;
+    var e = end;
+    while (s < e && is_ws_byte(byte_at(ptr, s))) {
+        s += 1;
+    }
+    while (e > s && is_ws_byte(byte_at(ptr, e - 1))) {
+        e -= 1;
+    }
+    store_i64_at(out, 0, s);
+    store_i64_at(out, 8, e);
+    return;
+}
+
+// ---- 可增长缓冲状态 ----
+
+/// 读写状态数据缓冲内的 Int 单元（调用方须确保容量足够）。
+pub fn state_cell_get(st: Int, off: Int) -> Int {
+    return cell_get(state_data(st), off);
+}
+
+pub fn state_cell_set(st: Int, off: Int, value: Int) -> Unit {
+    cell_set(state_data(st), off, value);
+    return;
+}
+
+pub fn state_data(st: Int) -> Int {
+    return load_i64_at(st, 0);
+}
+
+pub fn state_cap(st: Int) -> Int {
+    return load_i64_at(st, 8);
+}
+
+pub fn state_len(st: Int) -> Int {
+    return load_i64_at(st, 16);
+}
+
+pub fn state_set_len(st: Int, value: Int) -> Unit {
+    store_i64_at(st, 16, value);
+    return;
+}
+
+/// 以自有原生堆缓冲初始化状态（初始容量至少 16 字节）。
+pub fn state_init_owned(st: Int, init_cap: Int) -> Bool {
+    var cap = init_cap;
+    if (cap < 16) {
+        cap = 16;
+    }
+    let ptr = native_net::native_alloc(cap);
+    if (ptr == 0) {
+        store_i64_at(st, 0, 0);
+        store_i64_at(st, 8, 0);
+        store_i64_at(st, 16, 0);
+        store_i64_at(st, 24, 0);
+        return false;
+    }
+    store_i64_at(st, 0, ptr);
+    store_i64_at(st, 8, cap);
+    store_i64_at(st, 16, 0);
+    store_i64_at(st, 24, 1);
+    return true;
+}
+
+/// 释放状态自有缓冲并清零状态。
+pub fn state_free(st: Int) -> Unit {
+    let ptr = load_i64_at(st, 0);
+    let owned = load_i64_at(st, 24);
+    if (owned != 0 && ptr != 0) {
+        native_net::native_free(ptr);
+    }
+    store_i64_at(st, 0, 0);
+    store_i64_at(st, 8, 0);
+    store_i64_at(st, 16, 0);
+    store_i64_at(st, 24, 0);
+    return;
+}
+
+/// 清空内容（保留容量）。
+pub fn state_reset(st: Int) -> Unit {
+    store_i64_at(st, 16, 0);
+    return;
+}
+
+/// 确保剩余容量至少 `extra` 字节；容量不足时按 2 倍增长（重新分配并复制）。
+pub fn state_reserve(st: Int, extra: Int) -> Bool {
+    let len = load_i64_at(st, 16);
+    let cap = load_i64_at(st, 8);
+    let need = len + extra;
+    if (need <= cap) {
+        return true;
+    }
+    var new_cap = cap;
+    if (new_cap < 16) {
+        new_cap = 16;
+    }
+    while (new_cap < need) {
+        new_cap = new_cap * 2;
+    }
+    let new_ptr = native_net::native_alloc(new_cap);
+    if (new_ptr == 0) {
+        return false;
+    }
+    let old_ptr = load_i64_at(st, 0);
+    let owned = load_i64_at(st, 24);
+    if (old_ptr != 0 && len > 0) {
+        bytes_copy(new_ptr, old_ptr, len);
+    }
+    if (owned != 0 && old_ptr != 0) {
+        native_net::native_free(old_ptr);
+    }
+    store_i64_at(st, 0, new_ptr);
+    store_i64_at(st, 8, new_cap);
+    store_i64_at(st, 24, 1);
+    return true;
+}
+
+/// 追加单字节。
+pub fn state_put_u8(st: Int, b: Int) -> Bool {
+    if (!state_reserve(st, 1)) {
+        return false;
+    }
+    let len = load_i64_at(st, 16);
+    put_u8(load_i64_at(st, 0), len, b);
+    store_i64_at(st, 16, len + 1);
+    return true;
+}
+
+/// 追加原生字节区段。
+pub fn state_put_bytes(st: Int, src: Int, src_len: Int) -> Bool {
+    if (src_len <= 0) {
+        return true;
+    }
+    if (!state_reserve(st, src_len)) {
+        return false;
+    }
+    let len = load_i64_at(st, 16);
+    bytes_copy(load_i64_at(st, 0) + len, src, src_len);
+    store_i64_at(st, 16, len + src_len);
+    return true;
+}
+
+/// 追加字面量文本（静态常量串，不产生 Tess 堆对象）。
+pub fn state_put_lit(st: Int, text: String) -> Bool {
+    let n = text.len();
+    if (n <= 0) {
+        return true;
+    }
+    if (!state_reserve(st, n)) {
+        return false;
+    }
+    let len = load_i64_at(st, 16);
+    let base = load_i64_at(st, 0) + len;
+    var i = 0;
+    while (i < n) {
+        put_u8(base, i, string::byte_at(text, i));
+        i += 1;
+    }
+    store_i64_at(st, 16, len + n);
+    return true;
+}
+
+/// 追加无符号十进制整数。
+pub fn state_put_uint(st: Int, value: Int) -> Bool {
+    if (value == 0) {
+        return state_put_u8(st, 48);
+    }
+    var digits = 0;
+    var probe = value;
+    while (probe > 0) {
+        digits += 1;
+        probe = probe / 10;
+    }
+    if (!state_reserve(st, digits)) {
+        return false;
+    }
+    let len = load_i64_at(st, 16);
+    let base = load_i64_at(st, 0);
+    var at = len + digits - 1;
+    var rest = value;
+    while (rest > 0) {
+        put_u8(base, at, 48 + rest % 10);
+        rest = rest / 10;
+        at -= 1;
+    }
+    store_i64_at(st, 16, len + digits);
+    return true;
+}
+
+/// 追加有符号十进制整数。
+pub fn state_put_int(st: Int, value: Int) -> Bool {
+    if (value < 0) {
+        if (!state_put_u8(st, 45)) {
+            return false;
+        }
+        return state_put_uint(st, 0 - value);
+    }
+    return state_put_uint(st, value);
+}
+
+fn hex_lower_digit(v: Int) -> Int {
+    let n = v & 15;
+    if (n < 10) {
+        return 48 + n;
+    }
+    return 87 + n;
+}
+
+/// 追加 8 位小写十六进制（取低 32 位，用于 CRC32）。
+pub fn state_put_hex8(st: Int, value: Int) -> Bool {
+    let masked = value & 0xFFFFFFFF;
+    if (!state_reserve(st, 8)) {
+        return false;
+    }
+    let len = load_i64_at(st, 16);
+    let base = load_i64_at(st, 0) + len;
+    var i = 0;
+    while (i < 8) {
+        let shift = 28 - i * 4;
+        put_u8(base, i, hex_lower_digit(masked >> shift));
+        i += 1;
+    }
+    store_i64_at(st, 16, len + 8);
+    return true;
+}
+
+fn json_needs_escape(b: Int) -> Bool {
+    return b < 32 || b == 34 || b == 92;
+}
+
+/// 追加 JSON 转义后的字符串内容（不含两侧引号），规则与 tess_json 一致。
+pub fn state_put_json_escaped(st: Int, ptr: Int, src_len: Int) -> Bool {
+    // 先按需预留最坏 6 倍空间，避免中途反复增长。
+    if (!state_reserve(st, src_len * 6 + 2)) {
+        return false;
+    }
+    var i = 0;
+    while (i < src_len) {
+        let b = byte_at(ptr, i);
+        if (!json_needs_escape(b)) {
+            let at = load_i64_at(st, 16);
+            put_u8(load_i64_at(st, 0), at, b);
+            store_i64_at(st, 16, at + 1);
+        } else if (b == 34) {
+            if (!state_put_lit(st, "\\\"")) {
+                return false;
+            }
+        } else if (b == 92) {
+            if (!state_put_lit(st, "\\\\")) {
+                return false;
+            }
+        } else if (b == 8) {
+            if (!state_put_lit(st, "\\b")) {
+                return false;
+            }
+        } else if (b == 12) {
+            if (!state_put_lit(st, "\\f")) {
+                return false;
+            }
+        } else if (b == 10) {
+            if (!state_put_lit(st, "\\n")) {
+                return false;
+            }
+        } else if (b == 13) {
+            if (!state_put_lit(st, "\\r")) {
+                return false;
+            }
+        } else if (b == 9) {
+            if (!state_put_lit(st, "\\t")) {
+                return false;
+            }
+        } else {
+            if (!state_put_lit(st, "\\u00")) {
+                return false;
+            }
+            if (!state_put_u8(st, hex_lower_digit(b / 16))) {
+                return false;
+            }
+            if (!state_put_u8(st, hex_lower_digit(b % 16))) {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// 追加带双引号的 JSON 字符串字面量。
+pub fn state_put_json_string(st: Int, ptr: Int, src_len: Int) -> Bool {
+    if (!state_put_u8(st, 34)) {
+        return false;
+    }
+    if (!state_put_json_escaped(st, ptr, src_len)) {
+        return false;
+    }
+    return state_put_u8(st, 34);
+}
+
+/// 追加带双引号的 JSON 字符串（字面量文本，静态常量串）。
+pub fn state_put_json_string_lit(st: Int, text: String) -> Bool {
+    if (!state_put_u8(st, 34)) {
+        return false;
+    }
+    let n = text.len();
+    var i = 0;
+    while (i < n) {
+        let b = string::byte_at(text, i);
+        if (!json_needs_escape(b)) {
+            if (!state_put_u8(st, b)) {
+                return false;
+            }
+        } else if (b == 34) {
+            if (!state_put_lit(st, "\\\"")) {
+                return false;
+            }
+        } else if (b == 92) {
+            if (!state_put_lit(st, "\\\\")) {
+                return false;
+            }
+        } else if (b == 8) {
+            if (!state_put_lit(st, "\\b")) {
+                return false;
+            }
+        } else if (b == 12) {
+            if (!state_put_lit(st, "\\f")) {
+                return false;
+            }
+        } else if (b == 10) {
+            if (!state_put_lit(st, "\\n")) {
+                return false;
+            }
+        } else if (b == 13) {
+            if (!state_put_lit(st, "\\r")) {
+                return false;
+            }
+        } else if (b == 9) {
+            if (!state_put_lit(st, "\\t")) {
+                return false;
+            }
+        } else {
+            if (!state_put_lit(st, "\\u00")) {
+                return false;
+            }
+            if (!state_put_u8(st, hex_lower_digit(b / 16))) {
+                return false;
+            }
+            if (!state_put_u8(st, hex_lower_digit(b % 16))) {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    return state_put_u8(st, 34);
+}
+
+// ---- 数字解析 ----
+
+/// 解析有符号十进制整数区段（可选 '-' 前缀 + 至少一位数字）；溢出或非法返回 false。
+pub fn parse_int_range(ptr: Int, start: Int, end: Int, out: Int) -> Bool {
+    if (start >= end) {
+        return false;
+    }
+    var i = start;
+    var negative = false;
+    if (byte_at(ptr, i) == 45) {
+        negative = true;
+        i += 1;
+    }
+    if (i >= end) {
+        return false;
+    }
+    var value = 0;
+    while (i < end) {
+        let b = byte_at(ptr, i);
+        if (b < 48 || b > 57) {
+            return false;
+        }
+        if (value > 100000000000000000) {
+            return false;
+        }
+        value = value * 10 + (b - 48);
+        i += 1;
+    }
+    if (negative) {
+        value = 0 - value;
+    }
+    store_i64_at(out, 0, value);
+    return true;
+}
+
+/// 解析非负十进制整数区段（仅数字）；溢出或非法返回 false。
+pub fn parse_uint_range(ptr: Int, start: Int, end: Int, out: Int) -> Bool {
+    if (start >= end) {
+        return false;
+    }
+    var i = start;
+    var value = 0;
+    while (i < end) {
+        let b = byte_at(ptr, i);
+        if (b < 48 || b > 57) {
+            return false;
+        }
+        if (value > 100000000000000000) {
+            return false;
+        }
+        value = value * 10 + (b - 48);
+        i += 1;
+    }
+    store_i64_at(out, 0, value);
+    return true;
+}

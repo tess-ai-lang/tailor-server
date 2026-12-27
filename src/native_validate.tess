@@ -1,0 +1,746 @@
+// Tailor Server 原生校验与编码层（纯字节运算，无 Tess 堆对象）：
+// 包名/版本/上传 ID/分片序号校验、SemVer 比较、严格 Base64 编解码、
+// 路径段百分号解码、查询串解码、ASCII 忽略大小写比较、CRC-32。
+// 语义与 validate.tess 保持一致。
+
+import std::string;
+import "native_buf.tess" as buf;
+
+// ---- 字符分类 ----
+
+fn is_lower_alnum(b: Int) -> Bool {
+    return (b >= 97 && b <= 122) || (b >= 48 && b <= 57);
+}
+
+fn is_digit(b: Int) -> Bool {
+    return b >= 48 && b <= 57;
+}
+
+fn is_ident_char(b: Int) -> Bool {
+    return is_digit(b) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45;
+}
+
+fn hex_value(b: Int) -> Int {
+    if (b >= 48 && b <= 57) {
+        return b - 48;
+    }
+    if (b >= 65 && b <= 70) {
+        return b - 55;
+    }
+    if (b >= 97 && b <= 102) {
+        return b - 87;
+    }
+    return 0 - 1;
+}
+
+// ---- 名称/ID 校验 ----
+
+pub fn is_valid_package_name(ptr: Int, len: Int) -> Bool {
+    if (len == 0 || len > 64) {
+        return false;
+    }
+    if (!is_lower_alnum(buf::byte_at(ptr, 0))) {
+        return false;
+    }
+    var i = 1;
+    while (i < len) {
+        let b = buf::byte_at(ptr, i);
+        let allowed = is_lower_alnum(b) || b == 46 || b == 95 || b == 45;
+        if (!allowed) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+pub fn is_valid_upload_id(ptr: Int, len: Int) -> Bool {
+    if (len == 0 || len > 64) {
+        return false;
+    }
+    if (!is_lower_alnum(buf::byte_at(ptr, 0))) {
+        return false;
+    }
+    var i = 1;
+    while (i < len) {
+        let b = buf::byte_at(ptr, i);
+        let allowed = is_lower_alnum(b) || b == 45;
+        if (!allowed) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+pub fn is_valid_chunk_index(ptr: Int, len: Int) -> Bool {
+    if (len == 0 || len > 6) {
+        return false;
+    }
+    var i = 0;
+    while (i < len) {
+        if (!is_digit(buf::byte_at(ptr, i))) {
+            return false;
+        }
+        i += 1;
+    }
+    if (len > 1 && buf::byte_at(ptr, 0) == 48) {
+        return false;
+    }
+    return true;
+}
+
+// ---- SemVer 校验 ----
+
+fn all_digits(ptr: Int, start: Int, end: Int) -> Bool {
+    if (start >= end) {
+        return false;
+    }
+    var i = start;
+    while (i < end) {
+        if (!is_digit(buf::byte_at(ptr, i))) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn valid_numeric_identifier(ptr: Int, start: Int, end: Int) -> Bool {
+    if (!all_digits(ptr, start, end)) {
+        return false;
+    }
+    let len = end - start;
+    if (len > 18) {
+        return false;
+    }
+    if (len > 1 && buf::byte_at(ptr, start) == 48) {
+        return false;
+    }
+    return true;
+}
+
+fn valid_identifier_list(ptr: Int, start: Int, end: Int, disallow_leading_zero: Bool) -> Bool {
+    if (start >= end) {
+        return false;
+    }
+    var part_start = start;
+    var i = start;
+    while (i <= end) {
+        let at_sep = i == end || buf::byte_at(ptr, i) == 46;
+        if (at_sep) {
+            if (i == part_start) {
+                return false;
+            }
+            var numeric = true;
+            var j = part_start;
+            while (j < i) {
+                let b = buf::byte_at(ptr, j);
+                if (!is_ident_char(b)) {
+                    return false;
+                }
+                if (!is_digit(b)) {
+                    numeric = false;
+                }
+                j += 1;
+            }
+            if (disallow_leading_zero && numeric) {
+                let plen = i - part_start;
+                if (plen > 18) {
+                    return false;
+                }
+                if (plen > 1 && buf::byte_at(ptr, part_start) == 48) {
+                    return false;
+                }
+            }
+            part_start = i + 1;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// 严格 SemVer 校验：`MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]`。
+pub fn is_valid_version(ptr: Int, len: Int) -> Bool {
+    if (len == 0 || len > 64) {
+        return false;
+    }
+    var plus = 0 - 1;
+    var i = 0;
+    while (i < len) {
+        if (buf::byte_at(ptr, i) == 43) {
+            plus = i;
+            i = len;
+        } else {
+            i += 1;
+        }
+    }
+    var build_ok = true;
+    var build_end = len;
+    if (plus >= 0) {
+        build_end = plus;
+        if (plus + 1 >= len) {
+            build_ok = false;
+        } else if (!valid_identifier_list(ptr, plus + 1, len, false)) {
+            build_ok = false;
+        }
+    }
+    if (!build_ok) {
+        return false;
+    }
+    var dash = 0 - 1;
+    i = 0;
+    while (i < build_end) {
+        if (buf::byte_at(ptr, i) == 45) {
+            dash = i;
+            i = build_end;
+        } else {
+            i += 1;
+        }
+    }
+    var core_end = build_end;
+    if (dash >= 0) {
+        core_end = dash;
+        if (dash + 1 >= build_end) {
+            return false;
+        }
+        if (!valid_identifier_list(ptr, dash + 1, build_end, true)) {
+            return false;
+        }
+    }
+    // core 必须为 3 段数字标识符。
+    var part_start = 0;
+    var part = 0;
+    i = 0;
+    while (i <= core_end) {
+        let at_sep = i == core_end || buf::byte_at(ptr, i) == 46;
+        if (at_sep) {
+            if (!valid_numeric_identifier(ptr, part_start, i)) {
+                return false;
+            }
+            part += 1;
+            part_start = i + 1;
+        }
+        i += 1;
+    }
+    return part == 3;
+}
+
+// ---- SemVer 比较（忽略 build 元数据） ----
+
+fn numeric_value(ptr: Int, start: Int, end: Int) -> Int {
+    var i = start;
+    var value = 0;
+    while (i < end) {
+        let b = buf::byte_at(ptr, i);
+        if (b < 48 || b > 57) {
+            return 0;
+        }
+        if (value > 100000000000000000) {
+            return 0;
+        }
+        value = value * 10 + (b - 48);
+        i += 1;
+    }
+    return value;
+}
+
+fn compare_int(a: Int, b: Int) -> Int {
+    if (a < b) {
+        return -1;
+    }
+    if (a > b) {
+        return 1;
+    }
+    return 0;
+}
+
+fn compare_text_range(a: Int, a_start: Int, a_end: Int, b: Int, b_start: Int, b_end: Int) -> Int {
+    var i = 0;
+    let alen = a_end - a_start;
+    let blen = b_end - b_start;
+    while (i < alen && i < blen) {
+        let x = buf::byte_at(a, a_start + i);
+        let y = buf::byte_at(b, b_start + i);
+        if (x < y) {
+            return -1;
+        }
+        if (x > y) {
+            return 1;
+        }
+        i += 1;
+    }
+    return compare_int(alen, blen);
+}
+
+fn compare_numeric_ranges(a: Int, a_start: Int, a_end: Int, b: Int, b_start: Int, b_end: Int) -> Int {
+    let x = numeric_value(a, a_start, a_end);
+    let y = numeric_value(b, b_start, b_end);
+    return compare_int(x, y);
+}
+
+fn count_parts(ptr: Int, start: Int, end: Int) -> Int {
+    if (start >= end) {
+        return 0;
+    }
+    var count = 1;
+    var i = start;
+    while (i < end) {
+        if (buf::byte_at(ptr, i) == 46) {
+            count += 1;
+        }
+        i += 1;
+    }
+    return count;
+}
+
+fn compare_prerelease_ranges(a: Int, a_start: Int, a_end: Int, b: Int, b_start: Int, b_end: Int) -> Int {
+    var ap = a_start;
+    var bp = b_start;
+    while (ap < a_end && bp < b_end) {
+        var ae = ap;
+        while (ae < a_end && buf::byte_at(a, ae) != 46) {
+            ae += 1;
+        }
+        var be = bp;
+        while (be < b_end && buf::byte_at(b, be) != 46) {
+            be += 1;
+        }
+        let left_num = all_digits(a, ap, ae);
+        let right_num = all_digits(b, bp, be);
+        var c = 0;
+        if (left_num && right_num) {
+            c = compare_numeric_ranges(a, ap, ae, b, bp, be);
+        } else if (left_num) {
+            c = -1;
+        } else if (right_num) {
+            c = 1;
+        } else {
+            c = compare_text_range(a, ap, ae, b, bp, be);
+        }
+        if (c != 0) {
+            return c;
+        }
+        ap = ae + 1;
+        bp = be + 1;
+    }
+    return compare_int(count_parts(a, a_start, a_end), count_parts(b, b_start, b_end));
+}
+
+/// SemVer 2.0.0 优先级比较：a < b 返回 -1，相等 0，a > b 返回 1。
+pub fn compare_versions(a: Int, a_len: Int, b: Int, b_len: Int) -> Int {
+    // core 部分按 3 段数值比较。
+    var ac_end = a_len;
+    var i = 0;
+    while (i < a_len) {
+        if (buf::byte_at(a, i) == 45 || buf::byte_at(a, i) == 43) {
+            ac_end = i;
+            i = a_len;
+        } else {
+            i += 1;
+        }
+    }
+    var bc_end = b_len;
+    i = 0;
+    while (i < b_len) {
+        if (buf::byte_at(b, i) == 45 || buf::byte_at(b, i) == 43) {
+            bc_end = i;
+            i = b_len;
+        } else {
+            i += 1;
+        }
+    }
+    var a_start = 0;
+    var b_start = 0;
+    var part = 0;
+    while (part < 3 && a_start <= ac_end && b_start <= bc_end) {
+        var ae = a_start;
+        while (ae < ac_end && buf::byte_at(a, ae) != 46) {
+            ae += 1;
+        }
+        var be = b_start;
+        while (be < bc_end && buf::byte_at(b, be) != 46) {
+            be += 1;
+        }
+        let c = compare_numeric_ranges(a, a_start, ae, b, b_start, be);
+        if (c != 0) {
+            return c;
+        }
+        a_start = ae + 1;
+        b_start = be + 1;
+        part += 1;
+    }
+    // prerelease 比较。
+    let a_span = 0;
+    let b_span = 0;
+    let _unused = a_span + b_span;
+    var ap = 0;
+    var ap_len = 0;
+    var bp = 0;
+    var bp_len = 0;
+    var abe = a_len;
+    i = 0;
+    while (i < a_len) {
+        if (buf::byte_at(a, i) == 43) {
+            abe = i;
+            i = a_len;
+        } else {
+            i += 1;
+        }
+    }
+    var bbe = b_len;
+    i = 0;
+    while (i < b_len) {
+        if (buf::byte_at(b, i) == 43) {
+            bbe = i;
+            i = b_len;
+        } else {
+            i += 1;
+        }
+    }
+    var a_dash = 0 - 1;
+    i = 0;
+    while (i < abe) {
+        if (buf::byte_at(a, i) == 45) {
+            a_dash = i;
+            i = abe;
+        } else {
+            i += 1;
+        }
+    }
+    var b_dash = 0 - 1;
+    i = 0;
+    while (i < bbe) {
+        if (buf::byte_at(b, i) == 45) {
+            b_dash = i;
+            i = bbe;
+        } else {
+            i += 1;
+        }
+    }
+    if (a_dash >= 0) {
+        ap = a_dash + 1;
+        ap_len = abe - ap;
+    }
+    if (b_dash >= 0) {
+        bp = b_dash + 1;
+        bp_len = bbe - bp;
+    }
+    if (ap_len == 0 && bp_len == 0) {
+        return 0;
+    }
+    if (ap_len == 0) {
+        return 1;
+    }
+    if (bp_len == 0) {
+        return -1;
+    }
+    return compare_prerelease_ranges(a, ap, ap + ap_len, b, bp, bp + bp_len);
+}
+
+// ---- Base64 ----
+
+fn b64_value(b: Int) -> Int {
+    if (b >= 65 && b <= 90) {
+        return b - 65;
+    }
+    if (b >= 97 && b <= 122) {
+        return b - 71;
+    }
+    if (b >= 48 && b <= 57) {
+        return b + 4;
+    }
+    if (b == 43) {
+        return 62;
+    }
+    if (b == 47) {
+        return 63;
+    }
+    return 0 - 1;
+}
+
+fn b64_char(index: Int) -> String {
+    let table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let idx = index & 63;
+    return string::byte_slice(table, idx, idx + 1);
+}
+
+/// 严格 Base64 解码到状态缓冲（先重置）。返回 0 成功，1..6 为错误码：
+/// 1 填充超过 2 个字符，2 填充后仍有数据，3 含非法字符，4 长度非 4 的倍数，
+/// 5 仅填充无数据，6 非规范填充位。
+pub fn base64_decode_strict(src: Int, src_len: Int, out: Int) -> Int {
+    buf::state_reset(out);
+    var total = 0;
+    var pads = 0;
+    var seen_pad = false;
+    var i = 0;
+    while (i < src_len) {
+        let b = buf::byte_at(src, i);
+        if (b == 32 || b == 9 || b == 10 || b == 13) {
+            i += 1;
+        } else if (b == 61) {
+            seen_pad = true;
+            pads += 1;
+            if (pads > 2) {
+                return 1;
+            }
+            total += 1;
+            i += 1;
+        } else {
+            if (seen_pad) {
+                return 2;
+            }
+            if (b64_value(b) < 0) {
+                return 3;
+            }
+            total += 1;
+            i += 1;
+        }
+    }
+    if (total % 4 != 0) {
+        return 4;
+    }
+    if (pads > 0 && total == 0) {
+        return 5;
+    }
+    // 预留输出容量（最多 3/4 输入）。
+    if (!buf::state_reserve(out, total / 4 * 3 + 1)) {
+        return 3;
+    }
+    var v0 = 0;
+    var v1 = 0;
+    var v2 = 0;
+    var v3 = 0;
+    var pos = 0;
+    var groups = total / 4;
+    var group = 0;
+    i = 0;
+    while (i < src_len) {
+        let b = buf::byte_at(src, i);
+        if (b != 32 && b != 9 && b != 10 && b != 13) {
+            var v = 0;
+            if (b == 61) {
+                v = 0;
+            } else {
+                v = b64_value(b);
+            }
+            if (pos == 0) {
+                v0 = v;
+            } else if (pos == 1) {
+                v1 = v;
+            } else if (pos == 2) {
+                v2 = v;
+            } else {
+                v3 = v;
+            }
+            pos += 1;
+            if (pos == 4) {
+                let is_last = group + 1 == groups;
+                let base = buf::state_data(out);
+                buf::put_u8(base, buf::state_len(out), (v0 << 2) | (v1 >> 4));
+                buf::state_set_len(out, buf::state_len(out) + 1);
+                if (is_last && pads >= 2) {
+                    if ((v1 & 15) != 0) {
+                        return 6;
+                    }
+                } else {
+                    let at = buf::state_len(out);
+                    buf::put_u8(base, at, ((v1 & 15) << 4) | (v2 >> 2));
+                    buf::state_set_len(out, at + 1);
+                }
+                if (is_last && pads >= 1) {
+                    if ((v2 & 3) != 0) {
+                        return 6;
+                    }
+                } else {
+                    let at = buf::state_len(out);
+                    buf::put_u8(base, at, ((v2 & 3) << 6) | v3);
+                    buf::state_set_len(out, at + 1);
+                }
+                pos = 0;
+                group += 1;
+            }
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+/// 标准 Base64 编码并追加到状态缓冲（线性开销）。
+pub fn base64_encode_into(src: Int, src_len: Int, out: Int) -> Bool {
+    let enc_len = ((src_len + 2) / 3) * 4;
+    if (!buf::state_reserve(out, enc_len + 1)) {
+        return false;
+    }
+    let table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    var i = 0;
+    while (i < src_len) {
+        let b0 = buf::byte_at(src, i);
+        let have1 = i + 1 < src_len;
+        let have2 = i + 2 < src_len;
+        var b1 = 0;
+        var b2 = 0;
+        if (have1) {
+            b1 = buf::byte_at(src, i + 1);
+        }
+        if (have2) {
+            b2 = buf::byte_at(src, i + 2);
+        }
+        let c0 = b0 >> 2;
+        let c1 = ((b0 & 3) << 4) | (b1 >> 4);
+        let c2 = ((b1 & 15) << 2) | (b2 >> 6);
+        let c3 = b2 & 63;
+        let at = buf::state_len(out);
+        let base = buf::state_data(out);
+        buf::put_u8(base, at, string::byte_at(table, c0));
+        if (have1) {
+            buf::put_u8(base, at + 1, string::byte_at(table, c1));
+            buf::put_u8(base, at + 2, string::byte_at(table, c2));
+        } else {
+            buf::put_u8(base, at + 1, string::byte_at(table, c1));
+            buf::put_u8(base, at + 2, 61);
+        }
+        if (have2) {
+            buf::put_u8(base, at + 3, string::byte_at(table, c3));
+        } else {
+            buf::put_u8(base, at + 3, 61);
+        }
+        buf::state_set_len(out, at + 4);
+        i += 3;
+    }
+    return true;
+}
+
+// ---- 百分号解码与查询串解码 ----
+
+/// URL 路径段百分号解码（仅 ASCII 转义），追加到状态缓冲；非法返回 false。
+pub fn percent_decode_into(src: Int, start: Int, end: Int, out: Int) -> Bool {
+    var i = start;
+    while (i < end) {
+        let b = buf::byte_at(src, i);
+        if (b == 37) {
+            if (i + 2 >= end) {
+                return false;
+            }
+            let h = hex_value(buf::byte_at(src, i + 1));
+            let l = hex_value(buf::byte_at(src, i + 2));
+            if (h < 0 || l < 0) {
+                return false;
+            }
+            let v = (h << 4) | l;
+            if (v >= 128) {
+                return false;
+            }
+            if (!buf::state_put_u8(out, v)) {
+                return false;
+            }
+            i += 3;
+        } else {
+            if (!buf::state_put_u8(out, b)) {
+                return false;
+            }
+            i += 1;
+        }
+    }
+    return true;
+}
+
+/// 查询串解码（`+` 转空格、`%XX` 解码；任一百分号转义非法时整段回退为仅 `+` 转空格）。
+pub fn query_decode_into(src: Int, start: Int, end: Int, out: Int) -> Bool {
+    var valid = true;
+    var i = start;
+    while (i < end) {
+        let b = buf::byte_at(src, i);
+        if (b == 37) {
+            if (i + 2 >= end) {
+                valid = false;
+                i = end;
+            } else {
+                let h = hex_value(buf::byte_at(src, i + 1));
+                let l = hex_value(buf::byte_at(src, i + 2));
+                if (h < 0 || l < 0) {
+                    valid = false;
+                    i = end;
+                } else {
+                    i += 3;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    i = start;
+    if (valid) {
+        while (i < end) {
+            let b = buf::byte_at(src, i);
+            if (b == 43) {
+                if (!buf::state_put_u8(out, 32)) {
+                    return false;
+                }
+                i += 1;
+            } else if (b == 37) {
+                let h = hex_value(buf::byte_at(src, i + 1));
+                let l = hex_value(buf::byte_at(src, i + 2));
+                if (!buf::state_put_u8(out, h * 16 + l)) {
+                    return false;
+                }
+                i += 3;
+            } else {
+                if (!buf::state_put_u8(out, b)) {
+                    return false;
+                }
+                i += 1;
+            }
+        }
+    } else {
+        while (i < end) {
+            let b = buf::byte_at(src, i);
+            if (b == 43) {
+                if (!buf::state_put_u8(out, 32)) {
+                    return false;
+                }
+            } else {
+                if (!buf::state_put_u8(out, b)) {
+                    return false;
+                }
+            }
+            i += 1;
+        }
+    }
+    return true;
+}
+
+// ---- CRC-32 ----
+
+/// 初始化 CRC-32 查表（256 个 Int，写入调用方提供的 2048 字节原生缓冲）。
+pub fn crc32_init_table(table: Int) -> Unit {
+    var n = 0;
+    while (n < 256) {
+        var c = n;
+        var k = 0;
+        while (k < 8) {
+            if ((c & 1) != 0) {
+                c = 0xEDB88320 ^ (c >> 1);
+            } else {
+                c = c >> 1;
+            }
+            k += 1;
+        }
+        buf::cell_set(table, n * 8, c & 0xFFFFFFFF);
+        n += 1;
+    }
+    return;
+}
+
+/// 计算字节区段的 CRC-32（IEEE 802.3，与 tess_zip::zip_crc32 一致）。
+pub fn crc32_bytes(ptr: Int, len: Int, table: Int) -> Int {
+    var crc = 0xFFFFFFFF;
+    var i = 0;
+    while (i < len) {
+        let idx = (crc ^ buf::byte_at(ptr, i)) & 0xFF;
+        let t = buf::cell_get(table, idx * 8);
+        crc = (crc >> 8) ^ t;
+        i += 1;
+    }
+    return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
+}

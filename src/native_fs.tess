@@ -1,0 +1,371 @@
+// Tailor Server 原生文件系统层：直接调用 kernel32 宽字符文件 API（extern 仅 Int 签名），
+// 路径以 UTF-8 原生字节传入、内部转换为 UTF-16LE，全部接口不接触 Tess String/数组。
+// `wide`/`wide_cap` 为调用方提供的 UTF-16 路径暂存缓冲（含 NUL），`tmp` 为 32 字节原生输出单元。
+
+import "native_buf.tess" as buf;
+
+extern fn CreateFileW(path: Int, access: Int, share: Int, sec: Int, disposition: Int, flags: Int, template: Int) -> Int;
+extern fn ReadFile(handle: Int, data: Int, to_read: Int, read_ptr: Int, overlapped: Int) -> Int;
+extern fn WriteFile(handle: Int, data: Int, write_len: Int, written_ptr: Int, overlapped: Int) -> Int;
+extern fn GetFileSizeEx(handle: Int, size_ptr: Int) -> Int;
+extern fn CloseHandle(handle: Int) -> Int;
+extern fn GetFileAttributesW(path: Int) -> Int;
+extern fn CreateDirectoryW(path: Int, sec: Int) -> Int;
+extern fn RemoveDirectoryW(path: Int) -> Int;
+extern fn DeleteFileW(path: Int) -> Int;
+
+const GENERIC_READ: Int = 0x80000000;
+const GENERIC_WRITE: Int = 0x40000000;
+const FILE_SHARE_ALL: Int = 7;
+const OPEN_EXISTING: Int = 3;
+const CREATE_ALWAYS: Int = 2;
+const FILE_ATTRIBUTE_NORMAL: Int = 0x80;
+
+fn load_i64_at(ptr: Int, off: Int) -> Int {
+    var value = 0;
+    unsafe {
+        value = load_i64(ptr + off);
+    };
+    return value;
+}
+
+fn store_i64_at(ptr: Int, off: Int, value: Int) -> Unit {
+    unsafe {
+        store_i64(ptr + off, value);
+    };
+    return;
+}
+
+fn write_wide_unit(dst: Int, pos: Int, unit: Int) -> Unit {
+    buf::put_u8(dst, pos, unit & 0xFF);
+    buf::put_u8(dst, pos + 1, (unit >> 8) & 0xFF);
+    return;
+}
+
+/// 将 UTF-8 路径转换为 NUL 结尾的 UTF-16LE 宽字符串（遇到非法 UTF-8 替换为 U+FFFD）。
+/// 成功返回写入字节数（不含 NUL）；缓冲不足返回 -1。
+pub fn path_to_wide(src: Int, src_len: Int, dst: Int, dst_cap: Int) -> Int {
+    if (dst_cap < 2) {
+        return 0 - 1;
+    }
+    var i = 0;
+    var pos = 0;
+    while (i < src_len) {
+        let b0 = buf::byte_at(src, i);
+        var cp = 0xFFFD;
+        var need = 1;
+        if (b0 < 0x80) {
+            cp = b0;
+            need = 1;
+        } else if (b0 >= 0xF0 && b0 <= 0xF7) {
+            cp = b0 & 0x07;
+            need = 4;
+        } else if (b0 >= 0xE0) {
+            cp = b0 & 0x0F;
+            need = 3;
+        } else if (b0 >= 0xC0) {
+            cp = b0 & 0x1F;
+            need = 2;
+        }
+        var valid = true;
+        if (i + need > src_len) {
+            valid = false;
+        }
+        if (valid && need > 1) {
+            var k = 1;
+            while (k < need) {
+                let bx = buf::byte_at(src, i + k);
+                if ((bx & 0xC0) != 0x80) {
+                    valid = false;
+                    break;
+                }
+                cp = (cp << 6) | (bx & 0x3F);
+                k += 1;
+            }
+        }
+        if (!valid) {
+            need = 1;
+            cp = 0xFFFD;
+        }
+        if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+            cp = 0xFFFD;
+        }
+        if (cp > 0xFFFF) {
+            if (pos + 4 > dst_cap - 2) {
+                return 0 - 1;
+            }
+            let v = cp - 0x10000;
+            write_wide_unit(dst, pos, 0xD800 + (v >> 10));
+            write_wide_unit(dst, pos + 2, 0xDC00 + (v & 0x3FF));
+            pos += 4;
+        } else {
+            if (pos + 2 > dst_cap - 2) {
+                return 0 - 1;
+            }
+            write_wide_unit(dst, pos, cp);
+            pos += 2;
+        }
+        i += need;
+    }
+    write_wide_unit(dst, pos, 0);
+    return pos;
+}
+
+fn prepare_wide(wide: Int, wide_cap: Int, path: Int, path_len: Int) -> Int {
+    return path_to_wide(path, path_len, wide, wide_cap);
+}
+
+fn valid_handle(h: Int) -> Bool {
+    return h > 0 && h < 0x7FFFFFFFFFFF;
+}
+
+fn attr_invalid(attr: Int) -> Bool {
+    return (attr & 0xFFFFFFFF) == 0xFFFFFFFF;
+}
+
+/// 路径是否已存在（文件或目录）。
+pub fn fs_exists(wide: Int, wide_cap: Int, path: Int, path_len: Int) -> Bool {
+    if (path_len <= 0) {
+        return false;
+    }
+    if (prepare_wide(wide, wide_cap, path, path_len) < 0) {
+        return false;
+    }
+    var attr = 0;
+    unsafe {
+        attr = GetFileAttributesW(wide);
+    };
+    return !attr_invalid(attr);
+}
+
+/// 路径是否存在且为目录。
+pub fn fs_is_dir(wide: Int, wide_cap: Int, path: Int, path_len: Int) -> Bool {
+    if (path_len <= 0) {
+        return false;
+    }
+    if (prepare_wide(wide, wide_cap, path, path_len) < 0) {
+        return false;
+    }
+    var attr = 0;
+    unsafe {
+        attr = GetFileAttributesW(wide);
+    };
+    if (attr_invalid(attr)) {
+        return false;
+    }
+    return (attr & 0x10) != 0;
+}
+
+/// 读取整个文件到状态缓冲 `st`（重置并覆盖）。失败返回 false。
+pub fn fs_read_all(wide: Int, wide_cap: Int, tmp: Int, path: Int, path_len: Int, st: Int) -> Bool {
+    if (path_len <= 0) {
+        return false;
+    }
+    if (prepare_wide(wide, wide_cap, path, path_len) < 0) {
+        return false;
+    }
+    var handle = 0;
+    unsafe {
+        handle = CreateFileW(wide, GENERIC_READ, FILE_SHARE_ALL, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+    };
+    if (!valid_handle(handle)) {
+        return false;
+    }
+    var size_ok = 0;
+    unsafe {
+        size_ok = GetFileSizeEx(handle, tmp);
+    };
+    if (size_ok == 0) {
+        unsafe {
+            CloseHandle(handle);
+        };
+        return false;
+    }
+    let size = load_i64_at(tmp, 0);
+    if (size < 0 || size > 0x7FFFFFFF) {
+        unsafe {
+            CloseHandle(handle);
+        };
+        return false;
+    }
+    buf::state_reset(st);
+    if (!buf::state_reserve(st, size)) {
+        unsafe {
+            CloseHandle(handle);
+        };
+        return false;
+    }
+    let data = buf::state_data(st);
+    var total = 0;
+    var success = true;
+    while (total < size && success) {
+        var left = size - total;
+        if (left > 1048576) {
+            left = 1048576;
+        }
+        store_i64_at(tmp, 0, 0);
+        var read_ok = 0;
+        unsafe {
+            read_ok = ReadFile(handle, data + total, left, tmp, 0);
+        };
+        if (read_ok == 0) {
+            success = false;
+        } else {
+            let got = load_i64_at(tmp, 0);
+            if (got <= 0) {
+                success = false;
+            } else {
+                total += got;
+            }
+        }
+    }
+    unsafe {
+        CloseHandle(handle);
+    };
+    if (!success) {
+        return false;
+    }
+    buf::state_set_len(st, total);
+    return true;
+}
+
+/// 覆盖写入整个文件（不存在则创建）。失败返回 false。
+pub fn fs_write_all(wide: Int, wide_cap: Int, tmp: Int, path: Int, path_len: Int, data: Int, data_len: Int) -> Bool {
+    if (path_len <= 0) {
+        return false;
+    }
+    if (prepare_wide(wide, wide_cap, path, path_len) < 0) {
+        return false;
+    }
+    var handle = 0;
+    unsafe {
+        handle = CreateFileW(wide, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    };
+    if (!valid_handle(handle)) {
+        return false;
+    }
+    var total = 0;
+    var success = true;
+    while (total < data_len && success) {
+        var left = data_len - total;
+        if (left > 1048576) {
+            left = 1048576;
+        }
+        store_i64_at(tmp, 0, 0);
+        var write_ok = 0;
+        unsafe {
+            write_ok = WriteFile(handle, data + total, left, tmp, 0);
+        };
+        if (write_ok == 0) {
+            success = false;
+        } else {
+            let wrote = load_i64_at(tmp, 0);
+            if (wrote <= 0) {
+                success = false;
+            } else {
+                total += wrote;
+            }
+        }
+    }
+    unsafe {
+        CloseHandle(handle);
+    };
+    return success;
+}
+
+/// 创建单级目录；返回是否成功（父目录须已存在）。
+pub fn fs_mkdir(wide: Int, wide_cap: Int, path: Int, path_len: Int) -> Bool {
+    if (path_len <= 0) {
+        return false;
+    }
+    if (prepare_wide(wide, wide_cap, path, path_len) < 0) {
+        return false;
+    }
+    var rc = 0;
+    unsafe {
+        rc = CreateDirectoryW(wide, 0);
+    };
+    return rc != 0;
+}
+
+/// 删除文件。
+pub fn fs_remove_file(wide: Int, wide_cap: Int, path: Int, path_len: Int) -> Bool {
+    if (path_len <= 0) {
+        return false;
+    }
+    if (prepare_wide(wide, wide_cap, path, path_len) < 0) {
+        return false;
+    }
+    var rc = 0;
+    unsafe {
+        rc = DeleteFileW(wide);
+    };
+    return rc != 0;
+}
+
+/// 删除空目录。
+pub fn fs_remove_dir(wide: Int, wide_cap: Int, path: Int, path_len: Int) -> Bool {
+    if (path_len <= 0) {
+        return false;
+    }
+    if (prepare_wide(wide, wide_cap, path, path_len) < 0) {
+        return false;
+    }
+    var rc = 0;
+    unsafe {
+        rc = RemoveDirectoryW(wide);
+    };
+    return rc != 0;
+}
+
+/// 逐级创建目录（已存在视为成功）；`work` 为临时工作状态。
+pub fn fs_ensure_dir(wide: Int, wide_cap: Int, path: Int, path_len: Int, work: Int) -> Bool {
+    if (path_len <= 0) {
+        return true;
+    }
+    if (fs_is_dir(wide, wide_cap, path, path_len)) {
+        return true;
+    }
+    buf::state_reset(work);
+    if (!buf::state_put_bytes(work, path, path_len)) {
+        return false;
+    }
+    let base = buf::state_data(work);
+    var i = 0;
+    while (i < path_len) {
+        let b = buf::byte_at(base, i);
+        if (b == 47 || b == 92) {
+            if (i > 0) {
+                if (!ensure_prefix(wide, wide_cap, base, i)) {
+                    return false;
+                }
+            }
+        }
+        i += 1;
+    }
+    return ensure_prefix(wide, wide_cap, base, path_len);
+}
+
+fn ensure_prefix(wide: Int, wide_cap: Int, base: Int, len: Int) -> Bool {
+    // 跳过盘符前缀（如 "C:"）与根路径。
+    if (len <= 0) {
+        return true;
+    }
+    let last = buf::byte_at(base, len - 1);
+    if (last == 58) {
+        return true;
+    }
+    if (len == 1 && (buf::byte_at(base, 0) == 47 || buf::byte_at(base, 0) == 92)) {
+        return true;
+    }
+    if (fs_is_dir(wide, wide_cap, base, len)) {
+        return true;
+    }
+    if (fs_exists(wide, wide_cap, base, len)) {
+        return false;
+    }
+    if (fs_mkdir(wide, wide_cap, base, len)) {
+        return true;
+    }
+    return fs_is_dir(wide, wide_cap, base, len);
+}

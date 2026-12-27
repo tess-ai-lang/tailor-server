@@ -1,0 +1,684 @@
+// Tailor Server 原生 JSON 解析层：在原生内存中把 JSON 文本解析为轻量节点池，
+// 并提供对象键查找、字符串解码（含转义/代理对）、整数读取、数组遍历等只读访问。
+// 全部接口交换 Int 地址，不创建 Tess String/数组。
+//
+// 节点池状态（pool）为 native_buf 状态块；每个节点 64 字节（8 个 Int）：
+//   +0  kind（0 object, 1 array, 2 string, 3 number, 4 true, 5 false, 6 null）
+//   +8  start（字符串内容起始 / 数字起始）
+//   +16 end（字符串内容结束 / 数字结束）
+//   +24 first_child（-1 无）
+//   +32 next_sibling（-1 无）
+//   +40 key_start（对象成员键内容起始，-1 非成员）
+//   +48 key_end
+//   +56 child_count
+// 解析游标块（ps，64 字节）：+0 src，+8 src len，+16 pos，+24 span(2 单元)，
+//   +40 key_span(2 单元)，+56 临时十六进制单元。
+
+import std::string;
+import "native_buf.tess" as buf;
+
+pub const JSON_KIND_OBJECT: Int = 0;
+pub const JSON_KIND_ARRAY: Int = 1;
+pub const JSON_KIND_STRING: Int = 2;
+pub const JSON_KIND_NUMBER: Int = 3;
+pub const JSON_KIND_TRUE: Int = 4;
+pub const JSON_KIND_FALSE: Int = 5;
+pub const JSON_KIND_NULL: Int = 6;
+
+const NODE_SIZE: Int = 64;
+const MAX_DEPTH: Int = 128;
+const PS_SPAN: Int = 24;
+const PS_KEY: Int = 40;
+const PS_HEX: Int = 56;
+
+fn pool_new_node(pool: Int) -> Int {
+    let len = buf::state_len(pool);
+    if (!buf::state_reserve(pool, NODE_SIZE)) {
+        return 0 - 1;
+    }
+    let idx = len / NODE_SIZE;
+    let data = buf::state_data(pool) + len;
+    var i = 0;
+    while (i < NODE_SIZE) {
+        buf::put_u8(data, i, 0);
+        i += 1;
+    }
+    buf::state_set_len(pool, len + NODE_SIZE);
+    node_set(pool, idx, 24, 0 - 1);
+    node_set(pool, idx, 32, 0 - 1);
+    node_set(pool, idx, 40, 0 - 1);
+    node_set(pool, idx, 48, 0 - 1);
+    node_set(pool, idx, 56, 0);
+    return idx;
+}
+
+fn node_base(pool: Int, idx: Int) -> Int {
+    return buf::state_data(pool) + idx * NODE_SIZE;
+}
+
+fn node_set(pool: Int, idx: Int, field_off: Int, value: Int) -> Unit {
+    buf::cell_set(node_base(pool, idx), field_off, value);
+    return;
+}
+
+fn node_get(pool: Int, idx: Int, field_off: Int) -> Int {
+    return buf::cell_get(node_base(pool, idx), field_off);
+}
+
+fn ps_pos(ps: Int) -> Int {
+    return buf::cell_get(ps, 16);
+}
+
+fn ps_set_pos(ps: Int, value: Int) -> Unit {
+    buf::cell_set(ps, 16, value);
+    return;
+}
+
+fn ps_src(ps: Int) -> Int {
+    return buf::cell_get(ps, 0);
+}
+
+fn ps_len(ps: Int) -> Int {
+    return buf::cell_get(ps, 8);
+}
+
+fn peek(ps: Int) -> Int {
+    let pos = ps_pos(ps);
+    if (pos >= ps_len(ps)) {
+        return 0 - 1;
+    }
+    return buf::byte_at(ps_src(ps), pos);
+}
+
+fn skip_ws(ps: Int) -> Unit {
+    let src = ps_src(ps);
+    let n = ps_len(ps);
+    var pos = ps_pos(ps);
+    var stop = false;
+    while (pos < n && !stop) {
+        let b = buf::byte_at(src, pos);
+        if (b == 32 || b == 9 || b == 10 || b == 13) {
+            pos += 1;
+        } else {
+            stop = true;
+        }
+    }
+    ps_set_pos(ps, pos);
+    return;
+}
+
+fn hex4(src: Int, pos: Int, end: Int, out: Int) -> Bool {
+    if (pos + 4 > end) {
+        return false;
+    }
+    var value = 0;
+    var i = 0;
+    while (i < 4) {
+        let b = buf::byte_at(src, pos + i);
+        var v = 0 - 1;
+        if (b >= 48 && b <= 57) {
+            v = b - 48;
+        } else if (b >= 65 && b <= 70) {
+            v = b - 55;
+        } else if (b >= 97 && b <= 102) {
+            v = b - 87;
+        }
+        if (v < 0) {
+            return false;
+        }
+        value = (value << 4) | v;
+        i += 1;
+    }
+    buf::cell_set(out, 0, value);
+    return true;
+}
+
+/// 解析 JSON 字符串字面量（游标位于起始双引号），把内容范围写入 span（+0 start，+8 end）。
+fn parse_string_span(ps: Int, span: Int) -> Bool {
+    let src = ps_src(ps);
+    let n = ps_len(ps);
+    var pos = ps_pos(ps);
+    if (pos >= n || buf::byte_at(src, pos) != 34) {
+        return false;
+    }
+    pos += 1;
+    let start = pos;
+    var done = false;
+    while (pos < n && !done) {
+        let b = buf::byte_at(src, pos);
+        if (b == 34) {
+            buf::cell_set(span, 0, start);
+            buf::cell_set(span, 8, pos);
+            ps_set_pos(ps, pos + 1);
+            return true;
+        }
+        if (b < 32) {
+            return false;
+        }
+        if (b == 92) {
+            if (pos + 1 >= n) {
+                return false;
+            }
+            let esc = buf::byte_at(src, pos + 1);
+            if (esc == 34 || esc == 92 || esc == 47 || esc == 98 || esc == 102 || esc == 110 || esc == 114 || esc == 116) {
+                pos += 2;
+            } else if (esc == 117) {
+                if (!hex4(src, pos + 2, n, ps + PS_HEX)) {
+                    return false;
+                }
+                pos += 6;
+            } else {
+                return false;
+            }
+        } else {
+            pos += 1;
+        }
+    }
+    return false;
+}
+
+fn parse_number(ps: Int, pool: Int) -> Int {
+    let src = ps_src(ps);
+    let n = ps_len(ps);
+    var pos = ps_pos(ps);
+    let start = pos;
+    if (pos < n && buf::byte_at(src, pos) == 45) {
+        pos += 1;
+    }
+    if (pos >= n) {
+        return 0 - 1;
+    }
+    let first = buf::byte_at(src, pos);
+    if (first == 48) {
+        pos += 1;
+    } else if (first >= 49 && first <= 57) {
+        pos += 1;
+        while (pos < n && buf::byte_at(src, pos) >= 48 && buf::byte_at(src, pos) <= 57) {
+            pos += 1;
+        }
+    } else {
+        return 0 - 1;
+    }
+    if (pos < n && buf::byte_at(src, pos) == 46) {
+        pos += 1;
+        if (pos >= n || buf::byte_at(src, pos) < 48 || buf::byte_at(src, pos) > 57) {
+            return 0 - 1;
+        }
+        while (pos < n && buf::byte_at(src, pos) >= 48 && buf::byte_at(src, pos) <= 57) {
+            pos += 1;
+        }
+    }
+    if (pos < n && (buf::byte_at(src, pos) == 101 || buf::byte_at(src, pos) == 69)) {
+        pos += 1;
+        if (pos < n && (buf::byte_at(src, pos) == 43 || buf::byte_at(src, pos) == 45)) {
+            pos += 1;
+        }
+        if (pos >= n || buf::byte_at(src, pos) < 48 || buf::byte_at(src, pos) > 57) {
+            return 0 - 1;
+        }
+        while (pos < n && buf::byte_at(src, pos) >= 48 && buf::byte_at(src, pos) <= 57) {
+            pos += 1;
+        }
+    }
+    ps_set_pos(ps, pos);
+    let idx = pool_new_node(pool);
+    if (idx < 0) {
+        return 0 - 1;
+    }
+    node_set(pool, idx, 0, JSON_KIND_NUMBER);
+    node_set(pool, idx, 8, start);
+    node_set(pool, idx, 16, pos);
+    return idx;
+}
+
+fn expect_literal(ps: Int, word: String) -> Bool {
+    let src = ps_src(ps);
+    let n = ps_len(ps);
+    let pos = ps_pos(ps);
+    let wlen = word.len();
+    if (pos + wlen > n) {
+        return false;
+    }
+    var i = 0;
+    while (i < wlen) {
+        if (buf::byte_at(src, pos + i) != string::byte_at(word, i)) {
+            return false;
+        }
+        i += 1;
+    }
+    ps_set_pos(ps, pos + wlen);
+    return true;
+}
+
+fn parse_value(ps: Int, pool: Int, depth: Int) -> Int {
+    if (depth > MAX_DEPTH) {
+        return 0 - 1;
+    }
+    skip_ws(ps);
+    let c = peek(ps);
+    if (c < 0) {
+        return 0 - 1;
+    }
+    if (c == 123) {
+        return parse_object(ps, pool, depth);
+    }
+    if (c == 91) {
+        return parse_array(ps, pool, depth);
+    }
+    if (c == 34) {
+        let span = ps + PS_SPAN;
+        buf::cell_set(span, 0, 0);
+        buf::cell_set(span, 8, 0);
+        if (!parse_string_span(ps, span)) {
+            return 0 - 1;
+        }
+        let idx = pool_new_node(pool);
+        if (idx < 0) {
+            return 0 - 1;
+        }
+        node_set(pool, idx, 0, JSON_KIND_STRING);
+        node_set(pool, idx, 8, buf::cell_get(span, 0));
+        node_set(pool, idx, 16, buf::cell_get(span, 8));
+        return idx;
+    }
+    if (c == 116) {
+        if (!expect_literal(ps, "true")) {
+            return 0 - 1;
+        }
+        let idx = pool_new_node(pool);
+        if (idx >= 0) {
+            node_set(pool, idx, 0, JSON_KIND_TRUE);
+        }
+        return idx;
+    }
+    if (c == 102) {
+        if (!expect_literal(ps, "false")) {
+            return 0 - 1;
+        }
+        let idx = pool_new_node(pool);
+        if (idx >= 0) {
+            node_set(pool, idx, 0, JSON_KIND_FALSE);
+        }
+        return idx;
+    }
+    if (c == 110) {
+        if (!expect_literal(ps, "null")) {
+            return 0 - 1;
+        }
+        let idx = pool_new_node(pool);
+        if (idx >= 0) {
+            node_set(pool, idx, 0, JSON_KIND_NULL);
+        }
+        return idx;
+    }
+    if (c == 45 || (c >= 48 && c <= 57)) {
+        return parse_number(ps, pool);
+    }
+    return 0 - 1;
+}
+
+fn parse_object(ps: Int, pool: Int, depth: Int) -> Int {
+    let idx = pool_new_node(pool);
+    if (idx < 0) {
+        return 0 - 1;
+    }
+    node_set(pool, idx, 0, JSON_KIND_OBJECT);
+    ps_set_pos(ps, ps_pos(ps) + 1);
+    skip_ws(ps);
+    if (peek(ps) == 125) {
+        ps_set_pos(ps, ps_pos(ps) + 1);
+        return idx;
+    }
+    var count = 0;
+    var last_child = 0 - 1;
+    var done = false;
+    while (!done) {
+        skip_ws(ps);
+        if (peek(ps) != 34) {
+            return 0 - 1;
+        }
+        let key_span = ps + PS_KEY;
+        if (!parse_string_span(ps, key_span)) {
+            return 0 - 1;
+        }
+        let kstart = buf::cell_get(key_span, 0);
+        let kend = buf::cell_get(key_span, 8);
+        skip_ws(ps);
+        if (peek(ps) != 58) {
+            return 0 - 1;
+        }
+        ps_set_pos(ps, ps_pos(ps) + 1);
+        let child = parse_value(ps, pool, depth + 1);
+        if (child < 0) {
+            return 0 - 1;
+        }
+        node_set(pool, child, 40, kstart);
+        node_set(pool, child, 48, kend);
+        if (last_child < 0) {
+            node_set(pool, idx, 24, child);
+        } else {
+            node_set(pool, last_child, 32, child);
+        }
+        last_child = child;
+        count += 1;
+        skip_ws(ps);
+        let c = peek(ps);
+        if (c == 44) {
+            ps_set_pos(ps, ps_pos(ps) + 1);
+        } else if (c == 125) {
+            ps_set_pos(ps, ps_pos(ps) + 1);
+            done = true;
+        } else {
+            return 0 - 1;
+        }
+    }
+    node_set(pool, idx, 56, count);
+    return idx;
+}
+
+fn parse_array(ps: Int, pool: Int, depth: Int) -> Int {
+    let idx = pool_new_node(pool);
+    if (idx < 0) {
+        return 0 - 1;
+    }
+    node_set(pool, idx, 0, JSON_KIND_ARRAY);
+    ps_set_pos(ps, ps_pos(ps) + 1);
+    skip_ws(ps);
+    if (peek(ps) == 93) {
+        ps_set_pos(ps, ps_pos(ps) + 1);
+        return idx;
+    }
+    var count = 0;
+    var last_child = 0 - 1;
+    var done = false;
+    while (!done) {
+        let child = parse_value(ps, pool, depth + 1);
+        if (child < 0) {
+            return 0 - 1;
+        }
+        if (last_child < 0) {
+            node_set(pool, idx, 24, child);
+        } else {
+            node_set(pool, last_child, 32, child);
+        }
+        last_child = child;
+        count += 1;
+        skip_ws(ps);
+        let c = peek(ps);
+        if (c == 44) {
+            ps_set_pos(ps, ps_pos(ps) + 1);
+        } else if (c == 93) {
+            ps_set_pos(ps, ps_pos(ps) + 1);
+            done = true;
+        } else {
+            return 0 - 1;
+        }
+    }
+    node_set(pool, idx, 56, count);
+    return idx;
+}
+
+/// 解析 JSON 文本到节点池；成功返回 true（根节点固定为索引 0）。
+pub fn parse(pool: Int, src: Int, src_len: Int, ps: Int) -> Bool {
+    buf::state_reset(pool);
+    buf::cell_set(ps, 0, src);
+    buf::cell_set(ps, 8, src_len);
+    buf::cell_set(ps, 16, 0);
+    let root = parse_value(ps, pool, 0);
+    if (root != 0) {
+        return false;
+    }
+    skip_ws(ps);
+    return ps_pos(ps) == src_len;
+}
+
+// ---- 只读访问 ----
+
+pub fn kind_of(pool: Int, node: Int) -> Int {
+    return node_get(pool, node, 0);
+}
+
+pub fn text_start(pool: Int, node: Int) -> Int {
+    return node_get(pool, node, 8);
+}
+
+pub fn text_end(pool: Int, node: Int) -> Int {
+    return node_get(pool, node, 16);
+}
+
+pub fn child_count(pool: Int, node: Int) -> Int {
+    return node_get(pool, node, 56);
+}
+
+pub fn item_at(pool: Int, node: Int, index: Int) -> Int {
+    var cur = node_get(pool, node, 24);
+    var i = 0;
+    while (cur >= 0 && i < index) {
+        cur = node_get(pool, cur, 32);
+        i += 1;
+    }
+    return cur;
+}
+
+fn find_key_lit(pool: Int, src: Int, obj: Int, key: String) -> Int {
+    let klen = key.len();
+    var cur = node_get(pool, obj, 24);
+    while (cur >= 0) {
+        let ks = node_get(pool, cur, 40);
+        let ke = node_get(pool, cur, 48);
+        if (ks >= 0 && ke - ks == klen) {
+            if (buf::range_eq_lit(src, ks, klen, key)) {
+                return cur;
+            }
+        }
+        cur = node_get(pool, cur, 32);
+    }
+    return 0 - 1;
+}
+
+fn utf8_put(dst: Int, pos: Int, cap: Int, cp: Int) -> Int {
+    if (cp < 0x80) {
+        if (pos + 1 > cap) {
+            return 0 - 1;
+        }
+        buf::put_u8(dst, pos, cp);
+        return pos + 1;
+    }
+    if (cp < 0x800) {
+        if (pos + 2 > cap) {
+            return 0 - 1;
+        }
+        buf::put_u8(dst, pos, 0xC0 | (cp >> 6));
+        buf::put_u8(dst, pos + 1, 0x80 | (cp & 0x3F));
+        return pos + 2;
+    }
+    if (cp < 0x10000) {
+        if (pos + 3 > cap) {
+            return 0 - 1;
+        }
+        buf::put_u8(dst, pos, 0xE0 | (cp >> 12));
+        buf::put_u8(dst, pos + 1, 0x80 | ((cp >> 6) & 0x3F));
+        buf::put_u8(dst, pos + 2, 0x80 | (cp & 0x3F));
+        return pos + 3;
+    }
+    if (pos + 4 > cap) {
+        return 0 - 1;
+    }
+    buf::put_u8(dst, pos, 0xF0 | (cp >> 18));
+    buf::put_u8(dst, pos + 1, 0x80 | ((cp >> 12) & 0x3F));
+    buf::put_u8(dst, pos + 2, 0x80 | ((cp >> 6) & 0x3F));
+    buf::put_u8(dst, pos + 3, 0x80 | (cp & 0x3F));
+    return pos + 4;
+}
+
+/// 解码字符串节点的内容到 `dst`（容量 `cap` 字节），返回字节数；容量不足/非法返回 -1。
+/// `tmp` 为 8 字节临时单元。
+pub fn decode_string(src: Int, pool: Int, node: Int, dst: Int, cap: Int, tmp: Int) -> Int {
+    if (kind_of(pool, node) != JSON_KIND_STRING) {
+        return 0 - 1;
+    }
+    let start = text_start(pool, node);
+    let end = text_end(pool, node);
+    var pos = start;
+    var out = 0;
+    while (pos < end) {
+        let b = buf::byte_at(src, pos);
+        if (b != 92) {
+            if (out >= cap) {
+                return 0 - 1;
+            }
+            buf::put_u8(dst, out, b);
+            out += 1;
+            pos += 1;
+        } else {
+            if (pos + 1 >= end) {
+                return 0 - 1;
+            }
+            let esc = buf::byte_at(src, pos + 1);
+            if (esc == 34 || esc == 92 || esc == 47) {
+                if (out >= cap) {
+                    return 0 - 1;
+                }
+                buf::put_u8(dst, out, esc);
+                out += 1;
+                pos += 2;
+            } else if (esc == 98 || esc == 102 || esc == 110 || esc == 114 || esc == 116) {
+                var ch = 0;
+                if (esc == 98) {
+                    ch = 8;
+                } else if (esc == 102) {
+                    ch = 12;
+                } else if (esc == 110) {
+                    ch = 10;
+                } else if (esc == 114) {
+                    ch = 13;
+                } else {
+                    ch = 9;
+                }
+                if (out >= cap) {
+                    return 0 - 1;
+                }
+                buf::put_u8(dst, out, ch);
+                out += 1;
+                pos += 2;
+            } else if (esc == 117) {
+                if (!hex4(src, pos + 2, end, tmp)) {
+                    return 0 - 1;
+                }
+                var cp = buf::cell_get(tmp, 0);
+                pos += 6;
+                if (cp >= 0xD800 && cp <= 0xDBFF) {
+                    if (pos + 6 <= end && buf::byte_at(src, pos) == 92 && buf::byte_at(src, pos + 1) == 117) {
+                        if (hex4(src, pos + 2, end, tmp)) {
+                            let lo = buf::cell_get(tmp, 0);
+                            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                pos += 6;
+                            }
+                        }
+                    }
+                }
+                if (cp >= 0xD800 && cp <= 0xDFFF) {
+                    cp = 0xFFFD;
+                }
+                let next = utf8_put(dst, out, cap, cp);
+                if (next < 0) {
+                    return 0 - 1;
+                }
+                out = next;
+            } else {
+                return 0 - 1;
+            }
+        }
+    }
+    return out;
+}
+
+/// 读取数字节点的整数值（仅接受可选 '-' + 纯数字 token）。
+pub fn int_value(src: Int, pool: Int, node: Int, out: Int) -> Bool {
+    if (kind_of(pool, node) != JSON_KIND_NUMBER) {
+        return false;
+    }
+    let start = text_start(pool, node);
+    let end = text_end(pool, node);
+    var i = start;
+    var negative = false;
+    if (i < end && buf::byte_at(src, i) == 45) {
+        negative = true;
+        i += 1;
+    }
+    if (i >= end) {
+        return false;
+    }
+    var value = 0;
+    while (i < end) {
+        let b = buf::byte_at(src, i);
+        if (b < 48 || b > 57) {
+            return false;
+        }
+        if (value > 100000000000000000) {
+            return false;
+        }
+        value = value * 10 + (b - 48);
+        i += 1;
+    }
+    if (negative) {
+        value = 0 - value;
+    }
+    buf::cell_set(out, 0, value);
+    return true;
+}
+
+// ---- 便捷字段访问（对象成员） ----
+
+/// 读取对象字符串字段到 `dst`；字段缺失或非字符串返回 -1；容量不足返回 -1。
+pub fn get_string_field(src: Int, pool: Int, obj: Int, key: String, dst: Int, cap: Int, tmp: Int) -> Int {
+    let node = find_key_lit(pool, src, obj, key);
+    if (node < 0) {
+        return 0 - 1;
+    }
+    return decode_string(src, pool, node, dst, cap, tmp);
+}
+
+/// 读取对象整数字段到 out 单元；字段缺失或非整数返回 false。
+pub fn get_int_field(src: Int, pool: Int, obj: Int, key: String, out: Int) -> Bool {
+    let node = find_key_lit(pool, src, obj, key);
+    if (node < 0) {
+        return false;
+    }
+    return int_value(src, pool, node, out);
+}
+
+/// 读取对象数组字段的元素个数；字段缺失或非数组返回 -1。
+pub fn get_array_len(src: Int, pool: Int, obj: Int, key: String) -> Int {
+    let node = find_key_lit(pool, src, obj, key);
+    if (node < 0) {
+        return 0 - 1;
+    }
+    if (kind_of(pool, node) != JSON_KIND_ARRAY) {
+        return 0 - 1;
+    }
+    return child_count(pool, node);
+}
+
+/// 读取对象数组字段的节点索引；字段缺失或非数组返回 -1。
+pub fn get_array_node(src: Int, pool: Int, obj: Int, key: String) -> Int {
+    let node = find_key_lit(pool, src, obj, key);
+    if (node < 0) {
+        return 0 - 1;
+    }
+    if (kind_of(pool, node) != JSON_KIND_ARRAY) {
+        return 0 - 1;
+    }
+    return node;
+}
+
+/// 读取对象字段节点索引（任意类型）；缺失返回 -1。
+pub fn get_field_node(src: Int, pool: Int, obj: Int, key: String) -> Int {
+    return find_key_lit(pool, src, obj, key);
+}
+
+/// 根节点类型是否为对象。
+pub fn root_is_object(pool: Int) -> Bool {
+    return kind_of(pool, 0) == JSON_KIND_OBJECT;
+}

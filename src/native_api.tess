@@ -1,0 +1,3118 @@
+// Tailor Server 原生 API 层：全部 HTTP 端点的零分配原生实现。
+//
+// 与 api.tess 的业务契约保持一致（状态码、错误码/消息、JSON 字段顺序、响应头顺序），
+// 但整条请求处理路径只使用原生缓冲（Int 地址 + 字节长度）：不调用任何 plugin::* 导出、
+// 不创建/传递/返回任何 Tess String/数组/结构体，从而消除 tessc 0.6.20 插件桥接 Result
+// 泄漏与宿主 String 滞留。文件读写走 kernel32（native_fs），JSON/ZIP/Base64/SemVer 均自实现。
+//
+// 上下文 ctx（原生块，所有状态缓冲常驻复用，热路径零堆分配）：
+//   +0   data_dir 字节指针，+8 长度；+16 token 字节指针，+24 长度；+32 启动 tick
+//   +40  路径构建状态；+72 wide 缓冲指针，+80 容量（常量）
+//   +88  临时单元（32 字节：+0 fs 读写字数，+16 分段数）
+//   +120 文件读取状态；+152 响应正文状态；+184 响应输出状态；+216 解码路径分段状态
+//   +248 JSON 节点池；+280 JSON 解析游标（64 字节）
+//   +344..+536 S1..S6 暂存状态；+536 错误消息状态（zip 等）；+568 请求载荷/分块缓冲
+//   +600 CRC 表指针；+608 zip 工作区指针
+//   +616 分段偏移表（8 对 off/len，128 字节）
+//   +744 ensure_dir 工作状态；+776 错误消息构造状态；+808 查询键暂存；+840 名称数据；+872 名称索引
+//   +904 排序索引状态；+936 版本字符串数据；+968 版本字符串索引；+1000..+1160 S7..S12
+//   +1224 通用单元（64 字节）；+1288/+1320 JSON 发射暂存
+
+import std::string;
+import "native_buf.tess" as buf;
+import "native_net.tess" as native_net;
+import "native_fs.tess" as nfs;
+import "native_validate.tess" as nval;
+import "native_json.tess" as njson;
+import "native_zip.tess" as nzip;
+import "native_http.tess" as nhttp;
+
+// ---- 上下文布局 ----
+
+const CTX_DATA_PTR: Int = 0;
+const CTX_DATA_LEN: Int = 8;
+const CTX_TOKEN_PTR: Int = 16;
+const CTX_TOKEN_LEN: Int = 24;
+const CTX_STARTED: Int = 32;
+const CTX_PATH: Int = 40;
+const CTX_WIDE: Int = 72;
+const CTX_WIDE_CAP: Int = 80;
+const CTX_TMP: Int = 88;
+const CTX_FILE: Int = 120;
+const CTX_BODY_OUT: Int = 152;
+const CTX_OUT: Int = 184;
+const CTX_SEG: Int = 216;
+const CTX_POOL: Int = 248;
+const CTX_PS: Int = 280;
+const CTX_S1: Int = 344;
+const CTX_S2: Int = 376;
+const CTX_S3: Int = 408;
+const CTX_S4: Int = 440;
+const CTX_S5: Int = 472;
+const CTX_S6: Int = 504;
+const CTX_ZERR: Int = 536;
+const CTX_CHUNK: Int = 568;
+const CTX_CRC_TABLE: Int = 600;
+const CTX_ZIP_WORK: Int = 608;
+const CTX_SEG_OFFS: Int = 616;
+const CTX_ENSURE: Int = 744;
+const CTX_MSG: Int = 776;
+const CTX_QTMP: Int = 808;
+const CTX_NAMES: Int = 840;
+const CTX_NAMES_IDX: Int = 872;
+const CTX_ORDER: Int = 904;
+const CTX_VS_DATA: Int = 936;
+const CTX_VS_IDX: Int = 968;
+const CTX_S7: Int = 1000;
+const CTX_S8: Int = 1032;
+const CTX_S9: Int = 1064;
+const CTX_S10: Int = 1096;
+const CTX_S11: Int = 1128;
+const CTX_S12: Int = 1160;
+const CTX_CELL: Int = 1224;
+const CTX_JSCRATCH: Int = 1288;
+const CTX_JSCRATCH2: Int = 1320;
+const CTX_CELL2: Int = 1352;
+const CTX_CELL3: Int = 1416;
+const CTX_REQBODY: Int = 1480;
+const CTX_SIZE: Int = 1520;
+const WIDE_BUF_BYTES: Int = 8192;
+const CRC_TABLE_BYTES: Int = 2048;
+const ZIP_WORK_BYTES: Int = 16384;
+
+const MAX_TLB_BYTES: Int = 16777216;
+const MAX_DESCRIPTION_LEN: Int = 2000;
+const MAX_CHUNK_CHARS: Int = 16384;
+const MAX_CHUNK_BYTES: Int = 12288;
+const MAX_CHUNK_COUNT: Int = 4096;
+
+const ROUTE_INVALID_PATH: Int = 0;
+const ROUTE_HEALTH: Int = 1;
+const ROUTE_LIST: Int = 2;
+const ROUTE_DETAIL: Int = 3;
+const ROUTE_VERSION_META: Int = 4;
+const ROUTE_DOWNLOAD: Int = 5;
+const ROUTE_DELETE: Int = 6;
+const ROUTE_CREATE_UPLOAD: Int = 7;
+const ROUTE_UPLOAD_STATUS: Int = 8;
+const ROUTE_UPLOAD_CHUNK: Int = 9;
+const ROUTE_COMPLETE: Int = 10;
+const ROUTE_ABORT: Int = 11;
+const ROUTE_NOT_FOUND: Int = 12;
+const ROUTE_METHOD_NOT_ALLOWED: Int = 13;
+
+// ---- 上下文生命周期 ----
+
+fn zero_bytes(ptr: Int, len: Int) -> Unit {
+    var i = 0;
+    while (i < len) {
+        buf::put_u8(ptr, i, 0);
+        i += 1;
+    }
+    return;
+}
+
+fn copy_string_to_native(text: String, out_ptr_cell: Int) -> Bool {
+    let n = text.len();
+    let ptr = native_net::native_alloc(n + 1);
+    if (ptr == 0) {
+        return false;
+    }
+    var i = 0;
+    while (i < n) {
+        buf::put_u8(ptr, i, string::byte_at(text, i));
+        i += 1;
+    }
+    buf::put_u8(ptr, n, 0);
+    buf::cell_set(out_ptr_cell, 0, ptr);
+    return true;
+}
+
+fn init_state(ctx: Int, off: Int, cap: Int) -> Bool {
+    return buf::state_init_owned(ctx + off, cap);
+}
+
+/// 创建原生 API 上下文（启动时一次；复制 data_dir/token 字节并初始化常驻缓冲）。
+pub fn ctx_create(data_dir: String, token: String, started_tick: Int) -> Int {
+    let ctx = native_net::native_alloc(CTX_SIZE);
+    if (ctx == 0) {
+        return 0;
+    }
+    zero_bytes(ctx, CTX_SIZE);
+    if (!copy_string_to_native(data_dir, ctx + CTX_DATA_PTR)) {
+        native_net::native_free(ctx);
+        return 0;
+    }
+    buf::cell_set(ctx, CTX_DATA_LEN, data_dir.len());
+    if (!copy_string_to_native(token, ctx + CTX_TOKEN_PTR)) {
+        native_net::native_free(buf::cell_get(ctx, CTX_DATA_PTR));
+        native_net::native_free(ctx);
+        return 0;
+    }
+    buf::cell_set(ctx, CTX_TOKEN_LEN, token.len());
+    buf::cell_set(ctx, CTX_STARTED, started_tick);
+    let wide = native_net::native_alloc(WIDE_BUF_BYTES);
+    let crc = native_net::native_alloc(CRC_TABLE_BYTES);
+    let zip_work = native_net::native_alloc(ZIP_WORK_BYTES);
+    if (wide == 0 || crc == 0 || zip_work == 0) {
+        native_net::native_free(wide);
+        native_net::native_free(crc);
+        native_net::native_free(zip_work);
+        native_net::native_free(buf::cell_get(ctx, CTX_DATA_PTR));
+        native_net::native_free(buf::cell_get(ctx, CTX_TOKEN_PTR));
+        native_net::native_free(ctx);
+        return 0;
+    }
+    buf::cell_set(ctx, CTX_WIDE, wide);
+    buf::cell_set(ctx, CTX_WIDE_CAP, WIDE_BUF_BYTES);
+    buf::cell_set(ctx, CTX_CRC_TABLE, crc);
+    buf::cell_set(ctx, CTX_ZIP_WORK, zip_work);
+    nval::crc32_init_table(crc);
+    var inited = true;
+    inited = init_state(ctx, CTX_PATH, 256) && inited;
+    inited = init_state(ctx, CTX_FILE, 4096) && inited;
+    inited = init_state(ctx, CTX_BODY_OUT, 512) && inited;
+    inited = init_state(ctx, CTX_OUT, 512) && inited;
+    inited = init_state(ctx, CTX_SEG, 256) && inited;
+    inited = init_state(ctx, CTX_POOL, 4096) && inited;
+    inited = init_state(ctx, CTX_S1, 512) && inited;
+    inited = init_state(ctx, CTX_S2, 512) && inited;
+    inited = init_state(ctx, CTX_S3, 512) && inited;
+    inited = init_state(ctx, CTX_S4, 512) && inited;
+    inited = init_state(ctx, CTX_S5, 512) && inited;
+    inited = init_state(ctx, CTX_S6, 512) && inited;
+    inited = init_state(ctx, CTX_ZERR, 256) && inited;
+    inited = init_state(ctx, CTX_CHUNK, 1024) && inited;
+    inited = init_state(ctx, CTX_ENSURE, 256) && inited;
+    inited = init_state(ctx, CTX_MSG, 256) && inited;
+    inited = init_state(ctx, CTX_QTMP, 128) && inited;
+    inited = init_state(ctx, CTX_NAMES, 512) && inited;
+    inited = init_state(ctx, CTX_NAMES_IDX, 512) && inited;
+    inited = init_state(ctx, CTX_ORDER, 256) && inited;
+    inited = init_state(ctx, CTX_VS_DATA, 1024) && inited;
+    inited = init_state(ctx, CTX_VS_IDX, 512) && inited;
+    inited = init_state(ctx, CTX_S7, 512) && inited;
+    inited = init_state(ctx, CTX_S8, 512) && inited;
+    inited = init_state(ctx, CTX_S9, 512) && inited;
+    inited = init_state(ctx, CTX_S10, 512) && inited;
+    inited = init_state(ctx, CTX_S11, 1024) && inited;
+    inited = init_state(ctx, CTX_S12, 512) && inited;
+    inited = init_state(ctx, CTX_JSCRATCH, 512) && inited;
+    inited = init_state(ctx, CTX_JSCRATCH2, 512) && inited;
+    inited = init_state(ctx, CTX_REQBODY, 512) && inited;
+    if (!inited) {
+        ctx_free(ctx);
+        return 0;
+    }
+    return ctx;
+}
+
+fn free_state(ctx: Int, off: Int) -> Unit {
+    buf::state_free(ctx + off);
+    return;
+}
+
+/// 释放上下文及其全部原生缓冲。
+pub fn ctx_free(ctx: Int) -> Unit {
+    if (ctx == 0) {
+        return;
+    }
+    free_state(ctx, CTX_PATH);
+    free_state(ctx, CTX_FILE);
+    free_state(ctx, CTX_BODY_OUT);
+    free_state(ctx, CTX_OUT);
+    free_state(ctx, CTX_SEG);
+    free_state(ctx, CTX_POOL);
+    free_state(ctx, CTX_S1);
+    free_state(ctx, CTX_S2);
+    free_state(ctx, CTX_S3);
+    free_state(ctx, CTX_S4);
+    free_state(ctx, CTX_S5);
+    free_state(ctx, CTX_S6);
+    free_state(ctx, CTX_ZERR);
+    free_state(ctx, CTX_CHUNK);
+    free_state(ctx, CTX_ENSURE);
+    free_state(ctx, CTX_MSG);
+    free_state(ctx, CTX_QTMP);
+    free_state(ctx, CTX_NAMES);
+    free_state(ctx, CTX_NAMES_IDX);
+    free_state(ctx, CTX_ORDER);
+    free_state(ctx, CTX_VS_DATA);
+    free_state(ctx, CTX_VS_IDX);
+    free_state(ctx, CTX_S7);
+    free_state(ctx, CTX_S8);
+    free_state(ctx, CTX_S9);
+    free_state(ctx, CTX_S10);
+    free_state(ctx, CTX_S11);
+    free_state(ctx, CTX_S12);
+    free_state(ctx, CTX_JSCRATCH);
+    free_state(ctx, CTX_JSCRATCH2);
+    free_state(ctx, CTX_REQBODY);
+    native_net::native_free(buf::cell_get(ctx, CTX_WIDE));
+    native_net::native_free(buf::cell_get(ctx, CTX_CRC_TABLE));
+    native_net::native_free(buf::cell_get(ctx, CTX_ZIP_WORK));
+    native_net::native_free(buf::cell_get(ctx, CTX_DATA_PTR));
+    native_net::native_free(buf::cell_get(ctx, CTX_TOKEN_PTR));
+    native_net::native_free(ctx);
+    return;
+}
+
+// ---- 路径构建与文件系统包装 ----
+
+fn wide_ptr(ctx: Int) -> Int {
+    return buf::cell_get(ctx, CTX_WIDE);
+}
+
+fn path_reset(ctx: Int) -> Unit {
+    buf::state_reset(ctx + CTX_PATH);
+    return;
+}
+
+fn path_push_bytes(ctx: Int, ptr: Int, len: Int) -> Bool {
+    return buf::state_put_bytes(ctx + CTX_PATH, ptr, len);
+}
+
+fn path_push_lit(ctx: Int, lit: String) -> Bool {
+    return buf::state_put_lit(ctx + CTX_PATH, lit);
+}
+
+fn path_push_u(ctx: Int, value: Int) -> Bool {
+    return buf::state_put_uint(ctx + CTX_PATH, value);
+}
+
+fn path_data(ctx: Int) -> Int {
+    return buf::state_data(ctx + CTX_PATH);
+}
+
+fn path_size(ctx: Int) -> Int {
+    return buf::state_len(ctx + CTX_PATH);
+}
+
+fn path_begin_data(ctx: Int) -> Unit {
+    path_reset(ctx);
+    let dp = buf::cell_get(ctx, CTX_DATA_PTR);
+    let dl = buf::cell_get(ctx, CTX_DATA_LEN);
+    path_push_bytes(ctx, dp, dl);
+    return;
+}
+
+fn path_build_packages_root(ctx: Int) -> Unit {
+    path_begin_data(ctx);
+    path_push_lit(ctx, "/packages");
+    return;
+}
+
+fn path_build_index(ctx: Int) -> Unit {
+    path_build_packages_root(ctx);
+    path_push_lit(ctx, "/index.json");
+    return;
+}
+
+fn path_build_package_dir(ctx: Int, name: Int, name_len: Int) -> Unit {
+    path_build_packages_root(ctx);
+    path_push_lit(ctx, "/");
+    path_push_bytes(ctx, name, name_len);
+    return;
+}
+
+fn path_build_package_file(ctx: Int, name: Int, name_len: Int) -> Unit {
+    path_build_package_dir(ctx, name, name_len);
+    path_push_lit(ctx, "/package.json");
+    return;
+}
+
+fn path_build_version_dir(ctx: Int, name: Int, name_len: Int, ver: Int, ver_len: Int) -> Unit {
+    path_build_package_dir(ctx, name, name_len);
+    path_push_lit(ctx, "/versions/");
+    path_push_bytes(ctx, ver, ver_len);
+    return;
+}
+
+fn path_build_version_file(ctx: Int, name: Int, name_len: Int, ver: Int, ver_len: Int, fname: Int, fname_len: Int) -> Unit {
+    path_build_version_dir(ctx, name, name_len, ver, ver_len);
+    path_push_lit(ctx, "/");
+    path_push_bytes(ctx, fname, fname_len);
+    return;
+}
+
+fn path_build_uploads_root(ctx: Int) -> Unit {
+    path_begin_data(ctx);
+    path_push_lit(ctx, "/tmp/uploads");
+    return;
+}
+
+fn path_build_session_dir(ctx: Int, id: Int, id_len: Int) -> Unit {
+    path_build_uploads_root(ctx);
+    path_push_lit(ctx, "/");
+    path_push_bytes(ctx, id, id_len);
+    return;
+}
+
+fn path_build_session_file(ctx: Int, id: Int, id_len: Int) -> Unit {
+    path_build_session_dir(ctx, id, id_len);
+    path_push_lit(ctx, "/session.json");
+    return;
+}
+
+fn path_build_chunk_file(ctx: Int, id: Int, id_len: Int, index: Int) -> Unit {
+    path_build_session_dir(ctx, id, id_len);
+    path_push_lit(ctx, "/");
+    path_push_u(ctx, index);
+    path_push_lit(ctx, ".part");
+    return;
+}
+
+fn path_exists(ctx: Int) -> Bool {
+    return nfs::fs_exists(wide_ptr(ctx), WIDE_BUF_BYTES, path_data(ctx), path_size(ctx));
+}
+
+fn path_is_dir(ctx: Int) -> Bool {
+    return nfs::fs_is_dir(wide_ptr(ctx), WIDE_BUF_BYTES, path_data(ctx), path_size(ctx));
+}
+
+fn path_read_into(ctx: Int, st: Int) -> Bool {
+    return nfs::fs_read_all(wide_ptr(ctx), WIDE_BUF_BYTES, ctx + CTX_TMP, path_data(ctx), path_size(ctx), st);
+}
+
+fn path_write_from(ctx: Int, data: Int, len: Int) -> Bool {
+    return nfs::fs_write_all(wide_ptr(ctx), WIDE_BUF_BYTES, ctx + CTX_TMP, path_data(ctx), path_size(ctx), data, len);
+}
+
+fn path_mkdir(ctx: Int) -> Bool {
+    return nfs::fs_mkdir(wide_ptr(ctx), WIDE_BUF_BYTES, path_data(ctx), path_size(ctx));
+}
+
+fn path_rm_file(ctx: Int) -> Bool {
+    return nfs::fs_remove_file(wide_ptr(ctx), WIDE_BUF_BYTES, path_data(ctx), path_size(ctx));
+}
+
+fn path_rm_dir(ctx: Int) -> Bool {
+    return nfs::fs_remove_dir(wide_ptr(ctx), WIDE_BUF_BYTES, path_data(ctx), path_size(ctx));
+}
+
+fn path_ensure_dir(ctx: Int) -> Bool {
+    return nfs::fs_ensure_dir(wide_ptr(ctx), WIDE_BUF_BYTES, path_data(ctx), path_size(ctx), ctx + CTX_ENSURE);
+}
+
+// ---- 响应构造 ----
+
+fn status_reason(status: Int) -> String {
+    if (status == 200) {
+        return "OK";
+    }
+    if (status == 201) {
+        return "Created";
+    }
+    if (status == 400) {
+        return "Bad Request";
+    }
+    if (status == 401) {
+        return "Unauthorized";
+    }
+    if (status == 404) {
+        return "Not Found";
+    }
+    if (status == 405) {
+        return "Method Not Allowed";
+    }
+    if (status == 409) {
+        return "Conflict";
+    }
+    if (status == 413) {
+        return "Payload Too Large";
+    }
+    if (status == 500) {
+        return "Internal Server Error";
+    }
+    return "Unknown";
+}
+
+fn out_reset_head(ctx: Int, status: Int, content_type: String) -> Unit {
+    let out = ctx + CTX_OUT;
+    buf::state_reset(out);
+    buf::state_put_lit(out, "HTTP/1.1 ");
+    buf::state_put_uint(out, status);
+    buf::state_put_lit(out, " ");
+    buf::state_put_lit(out, status_reason(status));
+    buf::state_put_lit(out, "\r\nContent-Type: ");
+    buf::state_put_lit(out, content_type);
+    buf::state_put_lit(out, "\r\n");
+    return;
+}
+
+fn out_header(ctx: Int, name: String, value_ptr: Int, value_len: Int) -> Unit {
+    let out = ctx + CTX_OUT;
+    buf::state_put_lit(out, name);
+    buf::state_put_lit(out, ": ");
+    buf::state_put_bytes(out, value_ptr, value_len);
+    buf::state_put_lit(out, "\r\n");
+    return;
+}
+
+fn out_header_lit(ctx: Int, name: String, value: String) -> Unit {
+    let out = ctx + CTX_OUT;
+    buf::state_put_lit(out, name);
+    buf::state_put_lit(out, ": ");
+    buf::state_put_lit(out, value);
+    buf::state_put_lit(out, "\r\n");
+    return;
+}
+
+fn out_finish(ctx: Int, body_ptr: Int, body_len: Int) -> Unit {
+    let out = ctx + CTX_OUT;
+    buf::state_put_lit(out, "Content-Length: ");
+    buf::state_put_uint(out, body_len);
+    buf::state_put_lit(out, "\r\nConnection: close\r\n\r\n");
+    buf::state_put_bytes(out, body_ptr, body_len);
+    return;
+}
+
+fn respond_json(ctx: Int, status: Int) -> Unit {
+    let body = ctx + CTX_BODY_OUT;
+    out_reset_head(ctx, status, "application/json; charset=utf-8");
+    out_finish(ctx, buf::state_data(body), buf::state_len(body));
+    return;
+}
+
+fn respond_error_lit(ctx: Int, status: Int, code: String, message: String) -> Unit {
+    let body = ctx + CTX_BODY_OUT;
+    buf::state_reset(body);
+    buf::state_put_lit(body, "{\"error\":{\"code\":");
+    buf::state_put_json_string_lit(body, code);
+    buf::state_put_lit(body, ",\"message\":");
+    buf::state_put_json_string_lit(body, message);
+    buf::state_put_lit(body, "}}");
+    respond_json(ctx, status);
+    return;
+}
+
+fn msg_reset(ctx: Int) -> Unit {
+    buf::state_reset(ctx + CTX_MSG);
+    return;
+}
+
+fn msg_lit(ctx: Int, text: String) -> Unit {
+    buf::state_put_lit(ctx + CTX_MSG, text);
+    return;
+}
+
+fn msg_bytes(ctx: Int, ptr: Int, len: Int) -> Unit {
+    buf::state_put_bytes(ctx + CTX_MSG, ptr, len);
+    return;
+}
+
+fn msg_u(ctx: Int, value: Int) -> Unit {
+    buf::state_put_uint(ctx + CTX_MSG, value);
+    return;
+}
+
+fn msg_path_raw(ctx: Int, req: Int, path_ptr: Int, path_len: Int, path_is_slash: Bool) -> Unit {
+    if (path_is_slash) {
+        msg_lit(ctx, "/");
+    } else {
+        msg_bytes(ctx, path_ptr, path_len);
+    }
+    return;
+}
+
+fn respond_error_msg(ctx: Int, status: Int, code: String) -> Unit {
+    let body = ctx + CTX_BODY_OUT;
+    let msg = ctx + CTX_MSG;
+    buf::state_reset(body);
+    buf::state_put_lit(body, "{\"error\":{\"code\":");
+    buf::state_put_json_string_lit(body, code);
+    buf::state_put_lit(body, ",\"message\":");
+    buf::state_put_json_string(body, buf::state_data(msg), buf::state_len(msg));
+    buf::state_put_lit(body, "}}");
+    respond_json(ctx, status);
+    return;
+}
+
+fn respond_invalid_name(ctx: Int, name: Int, name_len: Int) -> Unit {
+    msg_reset(ctx);
+    msg_lit(ctx, "invalid package name: '");
+    msg_bytes(ctx, name, name_len);
+    msg_lit(ctx, "'");
+    respond_error_msg(ctx, 400, "invalid_name");
+    return;
+}
+
+fn respond_invalid_version(ctx: Int, ver: Int, ver_len: Int) -> Unit {
+    msg_reset(ctx);
+    msg_lit(ctx, "invalid version: '");
+    msg_bytes(ctx, ver, ver_len);
+    msg_lit(ctx, "'");
+    respond_error_msg(ctx, 400, "invalid_version");
+    return;
+}
+
+fn respond_invalid_upload_id(ctx: Int, id: Int, id_len: Int) -> Unit {
+    msg_reset(ctx);
+    msg_lit(ctx, "invalid upload id: '");
+    msg_bytes(ctx, id, id_len);
+    msg_lit(ctx, "'");
+    respond_error_msg(ctx, 400, "invalid_upload_id");
+    return;
+}
+
+fn respond_unauthorized(ctx: Int) -> Unit {
+    let body = ctx + CTX_BODY_OUT;
+    buf::state_reset(body);
+    buf::state_put_lit(body, "{\"error\":{\"code\":");
+    buf::state_put_json_string_lit(body, "unauthorized");
+    buf::state_put_lit(body, ",\"message\":");
+    buf::state_put_json_string_lit(body, "missing or invalid bearer token");
+    buf::state_put_lit(body, "}}");
+    out_reset_head(ctx, 401, "application/json; charset=utf-8");
+    out_header_lit(ctx, "WWW-Authenticate", "Bearer");
+    out_finish(ctx, buf::state_data(body), buf::state_len(body));
+    return;
+}
+
+fn respond_not_found_pkg(ctx: Int, name: Int, name_len: Int) -> Unit {
+    msg_reset(ctx);
+    msg_lit(ctx, "not found: package '");
+    msg_bytes(ctx, name, name_len);
+    msg_lit(ctx, "'");
+    respond_error_msg(ctx, 404, "not_found");
+    return;
+}
+
+// ---- JSON 字段辅助 ----
+
+fn field_str(ctx: Int, src: Int, src_len: Int, pool: Int, obj: Int, key: String, dst: Int) -> Int {
+    buf::state_reset(dst);
+    if (!buf::state_reserve(dst, src_len + 1)) {
+        return 0 - 1;
+    }
+    let len = njson::get_string_field(src, pool, obj, key, buf::state_data(dst), buf::state_cap(dst), ctx + CTX_TMP);
+    if (len < 0) {
+        buf::state_set_len(dst, 0);
+        return 0 - 1;
+    }
+    buf::state_set_len(dst, len);
+    return len;
+}
+
+fn field_int(ctx: Int, src: Int, src_len: Int, pool: Int, obj: Int, key: String) -> Int {
+    buf::cell_set(ctx + CTX_TMP, 0, 0);
+    if (!njson::get_int_field(src, pool, obj, key, ctx + CTX_TMP)) {
+        return 0;
+    }
+    return buf::cell_get(ctx + CTX_TMP, 0);
+}
+
+fn field_exists(ctx: Int, src: Int, pool: Int, obj: Int, key: String) -> Int {
+    return njson::get_field_node(src, pool, obj, key);
+}
+
+fn emit_version_fields(ctx: Int, out_st: Int, src: Int, src_len: Int, pool: Int, node: Int, include_latest: Bool, latest_flag: Bool) -> Unit {
+    let js = ctx + CTX_JSCRATCH;
+    buf::state_put_lit(out_st, "{\"name\":");
+    let nlen = decode_or_empty(ctx, src, src_len, pool, node, "name", js);
+    buf::state_put_json_string(out_st, buf::state_data(js), nlen);
+    buf::state_put_lit(out_st, ",\"version\":");
+    let vlen = decode_or_empty(ctx, src, src_len, pool, node, "version", js);
+    buf::state_put_json_string(out_st, buf::state_data(js), vlen);
+    buf::state_put_lit(out_st, ",\"filename\":");
+    let flen = decode_or_empty(ctx, src, src_len, pool, node, "filename", js);
+    buf::state_put_json_string(out_st, buf::state_data(js), flen);
+    buf::state_put_lit(out_st, ",\"alias\":");
+    let alen = decode_or_empty(ctx, src, src_len, pool, node, "alias", js);
+    buf::state_put_json_string(out_st, buf::state_data(js), alen);
+    buf::state_put_lit(out_st, ",\"target\":");
+    let tlen = decode_or_empty(ctx, src, src_len, pool, node, "target", js);
+    buf::state_put_json_string(out_st, buf::state_data(js), tlen);
+    buf::state_put_lit(out_st, ",\"entry\":");
+    let elen = decode_or_empty(ctx, src, src_len, pool, node, "entry", js);
+    buf::state_put_json_string(out_st, buf::state_data(js), elen);
+    buf::state_put_lit(out_st, ",\"abi_version\":");
+    buf::state_put_int(out_st, field_int(ctx, src, src_len, pool, node, "abi_version"));
+    buf::state_put_lit(out_st, ",\"size\":");
+    buf::state_put_int(out_st, field_int(ctx, src, src_len, pool, node, "size"));
+    buf::state_put_lit(out_st, ",\"crc32\":");
+    let clen = decode_or_empty(ctx, src, src_len, pool, node, "crc32", js);
+    buf::state_put_json_string(out_st, buf::state_data(js), clen);
+    buf::state_put_lit(out_st, ",\"files_count\":");
+    buf::state_put_int(out_st, field_int(ctx, src, src_len, pool, node, "files_count"));
+    if (include_latest) {
+        buf::state_put_lit(out_st, ",\"latest\":");
+        if (latest_flag) {
+            buf::state_put_lit(out_st, "true");
+        } else {
+            buf::state_put_lit(out_st, "false");
+        }
+    }
+    buf::state_put_lit(out_st, "}");
+    return;
+}
+
+fn decode_or_empty(ctx: Int, src: Int, src_len: Int, pool: Int, obj: Int, key: String, dst: Int) -> Int {
+    let len = field_str(ctx, src, src_len, pool, obj, key, dst);
+    if (len < 0) {
+        return 0;
+    }
+    return len;
+}
+
+/// 从固定暂存槽（S1=name,S2=version,S10=filename,S7=alias,S8=target,S9=entry；整数值在 CTX_CELL）
+/// 输出版本 JSON（保存包元数据时用于新记录）。
+fn emit_rec_from_slots(ctx: Int, out_st: Int, name_off: Int, ver_off: Int, include_latest: Bool, latest_flag: Bool) -> Unit {
+    let c0 = ctx + CTX_CELL;
+    let abi = buf::cell_get(c0, 0);
+    let size = buf::cell_get(c0, 8);
+    let crc_val = buf::cell_get(c0, 16);
+    let files = buf::cell_get(c0, 24);
+    buf::state_put_lit(out_st, "{\"name\":");
+    put_slot_json_string(ctx, out_st, name_off);
+    buf::state_put_lit(out_st, ",\"version\":");
+    put_slot_json_string(ctx, out_st, ver_off);
+    buf::state_put_lit(out_st, ",\"filename\":");
+    put_slot_json_string(ctx, out_st, CTX_S10);
+    buf::state_put_lit(out_st, ",\"alias\":");
+    put_slot_json_string(ctx, out_st, CTX_S7);
+    buf::state_put_lit(out_st, ",\"target\":");
+    put_slot_json_string(ctx, out_st, CTX_S8);
+    buf::state_put_lit(out_st, ",\"entry\":");
+    put_slot_json_string(ctx, out_st, CTX_S9);
+    buf::state_put_lit(out_st, ",\"abi_version\":");
+    buf::state_put_int(out_st, abi);
+    buf::state_put_lit(out_st, ",\"size\":");
+    buf::state_put_int(out_st, size);
+    buf::state_put_lit(out_st, ",\"crc32\":");
+    buf::state_put_u8(out_st, 34);
+    buf::state_put_hex8(out_st, crc_val);
+    buf::state_put_u8(out_st, 34);
+    buf::state_put_lit(out_st, ",\"files_count\":");
+    buf::state_put_int(out_st, files);
+    if (include_latest) {
+        buf::state_put_lit(out_st, ",\"latest\":");
+        if (latest_flag) {
+            buf::state_put_lit(out_st, "true");
+        } else {
+            buf::state_put_lit(out_st, "false");
+        }
+    }
+    buf::state_put_lit(out_st, "}");
+    return;
+}
+
+fn put_slot_json_string(ctx: Int, out_st: Int, off: Int) -> Unit {
+    let st = ctx + off;
+    buf::state_put_json_string(out_st, buf::state_data(st), buf::state_len(st));
+    return;
+}
+
+// ---- 路由：解码路径分段与匹配 ----
+
+fn seg_count(ctx: Int) -> Int {
+    return buf::cell_get(ctx + CTX_TMP, 16);
+}
+
+fn seg_ptr(ctx: Int, index: Int) -> Int {
+    let off = buf::cell_get(ctx + CTX_SEG_OFFS + index * 16, 0);
+    return buf::state_data(ctx + CTX_SEG) + off;
+}
+
+fn seg_len(ctx: Int, index: Int) -> Int {
+    return buf::cell_get(ctx + CTX_SEG_OFFS + index * 16, 8);
+}
+
+fn seg_store(ctx: Int, stored: Int, off: Int, len: Int) -> Unit {
+    if (stored < 8) {
+        buf::cell_set(ctx + CTX_SEG_OFFS + stored * 16, 0, off);
+        buf::cell_set(ctx + CTX_SEG_OFFS + stored * 16, 8, len);
+    }
+    return;
+}
+
+fn seg_eq_lit(ctx: Int, index: Int, lit: String) -> Bool {
+    if (index >= seg_count(ctx)) {
+        return false;
+    }
+    return buf::range_eq_lit(seg_ptr(ctx, index), 0, seg_len(ctx, index), lit);
+}
+
+fn method_eq_lit(req: Int, start: Int, len: Int, lit: String) -> Bool {
+    return buf::range_eq_lit(req, start, len, lit);
+}
+
+/// 解析路径并匹配路由；返回路由 ID（ROUTE_INVALID_PATH 表示非法路径）。
+/// 解码后的分段存放在 CTX_SEG，偏移表在 CTX_SEG_OFFS（最多保存前 8 段）。
+fn classify(ctx: Int, path_ptr: Int, path_len: Int, path_is_slash: Bool, req: Int, m_start: Int, m_len: Int) -> Int {
+    let seg_st = ctx + CTX_SEG;
+    buf::state_reset(seg_st);
+    var count = 0;
+    if (!path_is_slash) {
+        if (path_len == 0 || buf::byte_at(path_ptr, 0) != 47) {
+            return ROUTE_INVALID_PATH;
+        }
+        if (path_len > 1) {
+            var pos = 1;
+            var pending_empty = false;
+            while (pos <= path_len) {
+                let seg_start = pos;
+                while (pos < path_len && buf::byte_at(path_ptr, pos) != 47) {
+                    pos += 1;
+                }
+                let comp_len = pos - seg_start;
+                if (comp_len == 0) {
+                    pending_empty = true;
+                } else {
+                    if (pending_empty) {
+                        return ROUTE_INVALID_PATH;
+                    }
+                    let off = buf::state_len(seg_st);
+                    if (!nval::percent_decode_into(path_ptr, seg_start, pos, seg_st)) {
+                        return ROUTE_INVALID_PATH;
+                    }
+                    let dlen = buf::state_len(seg_st) - off;
+                    if (dlen == 0) {
+                        return ROUTE_INVALID_PATH;
+                    }
+                    seg_store(ctx, count, off, dlen);
+                    count += 1;
+                }
+                pos += 1;
+            }
+            if (count == 0) {
+                return ROUTE_INVALID_PATH;
+            }
+        }
+    }
+    buf::cell_set(ctx + CTX_TMP, 16, count);
+    // 路由判定（与 routes::match_route 一致）。
+    if (count == 1 && seg_eq_lit(ctx, 0, "health")) {
+        if (method_eq_lit(req, m_start, m_len, "GET")) {
+            return ROUTE_HEALTH;
+        }
+        return ROUTE_METHOD_NOT_ALLOWED;
+    }
+    if (count >= 3 && seg_eq_lit(ctx, 0, "api") && seg_eq_lit(ctx, 1, "v1") && seg_eq_lit(ctx, 2, "packages")) {
+        if (count == 3) {
+            if (method_eq_lit(req, m_start, m_len, "GET")) {
+                return ROUTE_LIST;
+            }
+            return ROUTE_METHOD_NOT_ALLOWED;
+        }
+        if (count == 4) {
+            if (method_eq_lit(req, m_start, m_len, "GET")) {
+                return ROUTE_DETAIL;
+            }
+            return ROUTE_METHOD_NOT_ALLOWED;
+        }
+        if (count == 6 && seg_eq_lit(ctx, 4, "versions")) {
+            if (method_eq_lit(req, m_start, m_len, "GET")) {
+                return ROUTE_VERSION_META;
+            }
+            if (method_eq_lit(req, m_start, m_len, "DELETE")) {
+                return ROUTE_DELETE;
+            }
+            return ROUTE_METHOD_NOT_ALLOWED;
+        }
+        if (count == 7 && seg_eq_lit(ctx, 4, "versions") && seg_eq_lit(ctx, 6, "uploads")) {
+            if (method_eq_lit(req, m_start, m_len, "POST")) {
+                return ROUTE_CREATE_UPLOAD;
+            }
+            return ROUTE_METHOD_NOT_ALLOWED;
+        }
+        if (count == 7 && seg_eq_lit(ctx, 4, "versions") && seg_eq_lit(ctx, 6, "download")) {
+            if (method_eq_lit(req, m_start, m_len, "GET")) {
+                return ROUTE_DOWNLOAD;
+            }
+            return ROUTE_METHOD_NOT_ALLOWED;
+        }
+        return ROUTE_NOT_FOUND;
+    }
+    if (count >= 4 && seg_eq_lit(ctx, 0, "api") && seg_eq_lit(ctx, 1, "v1") && seg_eq_lit(ctx, 2, "uploads")) {
+        if (count == 4) {
+            if (method_eq_lit(req, m_start, m_len, "GET")) {
+                return ROUTE_UPLOAD_STATUS;
+            }
+            if (method_eq_lit(req, m_start, m_len, "DELETE")) {
+                return ROUTE_ABORT;
+            }
+            return ROUTE_METHOD_NOT_ALLOWED;
+        }
+        if (count == 5 && seg_eq_lit(ctx, 4, "complete")) {
+            if (method_eq_lit(req, m_start, m_len, "PUT")) {
+                return ROUTE_COMPLETE;
+            }
+            return ROUTE_METHOD_NOT_ALLOWED;
+        }
+        if (count == 6 && seg_eq_lit(ctx, 4, "chunks")) {
+            if (method_eq_lit(req, m_start, m_len, "PUT")) {
+                return ROUTE_UPLOAD_CHUNK;
+            }
+            return ROUTE_METHOD_NOT_ALLOWED;
+        }
+        return ROUTE_NOT_FOUND;
+    }
+    return ROUTE_NOT_FOUND;
+}
+
+fn allow_value(ctx: Int, route: Int) -> String {
+    // 405 的 Allow 头值由路由 + 分段位置决定（与 match_route 相同）。
+    let count = seg_count(ctx);
+    if (route == ROUTE_METHOD_NOT_ALLOWED) {
+        if (count == 1) {
+            return "GET";
+        }
+        if (count >= 3 && seg_eq_lit(ctx, 0, "api") && seg_eq_lit(ctx, 1, "v1") && seg_eq_lit(ctx, 2, "packages")) {
+            if (count == 3 || count == 4) {
+                return "GET";
+            }
+            if (count == 6 && seg_eq_lit(ctx, 4, "versions")) {
+                return "GET, DELETE";
+            }
+            if (count == 7 && seg_eq_lit(ctx, 4, "versions") && seg_eq_lit(ctx, 6, "uploads")) {
+                return "POST";
+            }
+            if (count == 7 && seg_eq_lit(ctx, 4, "versions") && seg_eq_lit(ctx, 6, "download")) {
+                return "GET";
+            }
+        }
+        if (count >= 4 && seg_eq_lit(ctx, 0, "api") && seg_eq_lit(ctx, 1, "v1") && seg_eq_lit(ctx, 2, "uploads")) {
+            if (count == 4) {
+                return "GET, DELETE";
+            }
+            if (count == 5 && seg_eq_lit(ctx, 4, "complete")) {
+                return "PUT";
+            }
+            if (count == 6 && seg_eq_lit(ctx, 4, "chunks")) {
+                return "PUT";
+            }
+        }
+    }
+    return "GET";
+}
+
+// ---- 请求头/请求体/查询串 ----
+
+fn scan_headers(req: Int, req_len: Int, head_end: Int, name: String, out: Int) -> Bool {
+    // 在请求行之后、头部结束之前按行扫描，把首个匹配头的值范围写入 out（+0 ptr，+8 len）。
+    var line = 0;
+    while (line < req_len && buf::byte_at(req, line) != 10) {
+        line += 1;
+    }
+    line += 1;
+    let limit = head_end;
+    while (line < limit) {
+        var eol = line;
+        while (eol < limit && buf::byte_at(req, eol) != 10) {
+            eol += 1;
+        }
+        var ls = line;
+        var le = eol;
+        if (le > ls && buf::byte_at(req, le - 1) == 13) {
+            le -= 1;
+        }
+        if (le <= ls) {
+            return false;
+        }
+        var colon = ls;
+        while (colon < le && buf::byte_at(req, colon) != 58) {
+            colon += 1;
+        }
+        if (colon > ls && colon < le) {
+            var ks = ls;
+            var ke = colon;
+            while (ks < ke && is_ws(buf::byte_at(req, ks))) {
+                ks += 1;
+            }
+            while (ke > ks && is_ws(buf::byte_at(req, ke - 1))) {
+                ke -= 1;
+            }
+            if (ke - ks == name.len() && buf::range_eq_lit_ci(req, ks, name)) {
+                var vs = colon + 1;
+                var ve = le;
+                while (vs < ve && is_ws(buf::byte_at(req, vs))) {
+                    vs += 1;
+                }
+                while (ve > vs && is_ws(buf::byte_at(req, ve - 1))) {
+                    ve -= 1;
+                }
+                buf::cell_set(out, 0, req + vs);
+                buf::cell_set(out, 8, ve - vs);
+                return true;
+            }
+        }
+        line = eol + 1;
+    }
+    return false;
+}
+
+fn is_ws(b: Int) -> Bool {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+fn header_authorized(ctx: Int, req: Int, req_len: Int) -> Bool {
+    let tlen = buf::cell_get(ctx, CTX_TOKEN_LEN);
+    if (tlen == 0) {
+        return true;
+    }
+    let he = nhttp::header_end(req, req_len);
+    if (he <= 0) {
+        return false;
+    }
+    let hdr = ctx + CTX_CELL;
+    if (!scan_headers(req, req_len, he, "Authorization", hdr)) {
+        return false;
+    }
+    let vptr = buf::cell_get(hdr, 0);
+    let vlen = buf::cell_get(hdr, 8);
+    if (vlen != 7 + tlen) {
+        return false;
+    }
+    if (!buf::range_eq_lit(vptr, 0, 7, "Bearer ")) {
+        return false;
+    }
+    let tptr = buf::cell_get(ctx, CTX_TOKEN_PTR);
+    return buf::bytes_equal(vptr + 7, tptr, tlen);
+}
+
+/// 提取请求体：普通请求取 Content-Length 指定范围；chunked 请求解码到 CTX_CHUNK。
+/// 结果写入 out 单元（+0 ptr，+8 len）；解码失败返回 false。
+fn extract_body(ctx: Int, req: Int, req_len: Int, out: Int) -> Bool {
+    let he = nhttp::header_end(req, req_len);
+    if (he <= 0) {
+        buf::cell_set(out, 0, req);
+        buf::cell_set(out, 8, 0);
+        return true;
+    }
+    let hdr = ctx + CTX_CELL;
+    var chunked = false;
+    if (scan_headers(req, req_len, he, "Transfer-Encoding", hdr)) {
+        let vp = buf::cell_get(hdr, 0);
+        let vl = buf::cell_get(hdr, 8);
+        if (buf::range_contains_lit_ci(vp, 0, vl, "chunked")) {
+            chunked = true;
+        }
+    }
+    if (chunked) {
+        let clen = decode_chunked(ctx, req, he, req_len);
+        if (clen < 0) {
+            return false;
+        }
+        let chunk_st = ctx + CTX_REQBODY;
+        buf::cell_set(out, 0, buf::state_data(chunk_st));
+        buf::cell_set(out, 8, buf::state_len(chunk_st));
+        return true;
+    }
+    var cl = 0 - 1;
+    if (scan_headers(req, req_len, he, "Content-Length", hdr)) {
+        let vp = buf::cell_get(hdr, 0);
+        let vl = buf::cell_get(hdr, 8);
+        if (buf::parse_uint_range(vp, 0, vl, ctx + CTX_TMP)) {
+            let v = buf::cell_get(ctx + CTX_TMP, 0);
+            if (v >= 0) {
+                cl = v;
+            }
+        }
+    }
+    let avail = req_len - he;
+    var blen = avail;
+    if (cl >= 0 && avail > cl) {
+        blen = cl;
+    }
+    buf::cell_set(out, 0, req + he);
+    buf::cell_set(out, 8, blen);
+    return true;
+}
+
+fn decode_chunked(ctx: Int, req: Int, start: Int, end: Int) -> Int {
+    let out = ctx + CTX_REQBODY;
+    buf::state_reset(out);
+    var pos = start;
+    var finished = false;
+    while (!finished) {
+        if (pos >= end) {
+            return 0 - 1;
+        }
+        var eol = pos;
+        while (eol < end && buf::byte_at(req, eol) != 10) {
+            eol += 1;
+        }
+        if (eol >= end) {
+            return 0 - 1;
+        }
+        var line_end = eol;
+        if (line_end > pos && buf::byte_at(req, line_end - 1) == 13) {
+            line_end -= 1;
+        }
+        var size = 0;
+        var digits = 0;
+        var i = pos;
+        var line_done = false;
+        while (i < line_end && !line_done) {
+            let b = buf::byte_at(req, i);
+            if (b == 59 || b == 32 || b == 9) {
+                line_done = true;
+            } else {
+                var v = 0 - 1;
+                if (b >= 48 && b <= 57) {
+                    v = b - 48;
+                } else if (b >= 97 && b <= 102) {
+                    v = b - 87;
+                } else if (b >= 65 && b <= 70) {
+                    v = b - 55;
+                }
+                if (v < 0) {
+                    return 0 - 1;
+                }
+                size = size * 16 + v;
+                digits += 1;
+            }
+            i += 1;
+        }
+        if (digits == 0) {
+            return 0 - 1;
+        }
+        pos = eol + 1;
+        if (size == 0) {
+            // 终止块：消费可选 trailer 行直到空行。
+            var trailer_done = false;
+            while (!trailer_done) {
+                if (pos >= end) {
+                    return buf::state_len(out);
+                }
+                if (buf::byte_at(req, pos) == 10) {
+                    trailer_done = true;
+                } else if (buf::byte_at(req, pos) == 13 && pos + 1 < end && buf::byte_at(req, pos + 1) == 10) {
+                    trailer_done = true;
+                } else {
+                    var te = pos;
+                    while (te < end && buf::byte_at(req, te) != 10) {
+                        te += 1;
+                    }
+                    if (te >= end) {
+                        return buf::state_len(out);
+                    }
+                    pos = te + 1;
+                }
+            }
+            return buf::state_len(out);
+        }
+        if (pos + size > end) {
+            return 0 - 1;
+        }
+        if (!buf::state_put_bytes(out, req + pos, size)) {
+            return 0 - 1;
+        }
+        pos += size;
+        if (pos + 2 <= end && buf::byte_at(req, pos) == 13 && buf::byte_at(req, pos + 1) == 10) {
+            pos += 2;
+        } else if (pos < end && buf::byte_at(req, pos) == 10) {
+            pos += 1;
+        } else {
+            return 0 - 1;
+        }
+    }
+    return buf::state_len(out);
+}
+
+fn query_get_into(ctx: Int, req: Int, qs: Int, qe: Int, key: String, out_st: Int) -> Bool {
+    buf::state_reset(out_st);
+    if (qe <= qs) {
+        return false;
+    }
+    var seg_start = qs;
+    while (seg_start <= qe) {
+        var amp = seg_start;
+        while (amp < qe && buf::byte_at(req, amp) != 38) {
+            amp += 1;
+        }
+        let seg_end = amp;
+        if (seg_end > seg_start) {
+            var eq = seg_start;
+            while (eq < seg_end && buf::byte_at(req, eq) != 61) {
+                eq += 1;
+            }
+            if (eq < seg_end) {
+                let key_st = ctx + CTX_QTMP;
+                buf::state_reset(key_st);
+                nval::query_decode_into(req, seg_start, eq, key_st);
+                if (buf::state_len(key_st) == key.len() && buf::range_eq_lit(buf::state_data(key_st), 0, key.len(), key)) {
+                    nval::query_decode_into(req, eq + 1, seg_end, out_st);
+                    return true;
+                }
+            } else {
+                let key_st = ctx + CTX_QTMP;
+                buf::state_reset(key_st);
+                nval::query_decode_into(req, seg_start, seg_end, key_st);
+                if (buf::state_len(key_st) == key.len() && buf::range_eq_lit(buf::state_data(key_st), 0, key.len(), key)) {
+                    return true;
+                }
+            }
+        }
+        seg_start = amp + 1;
+    }
+    return false;
+}
+
+// ---- 数据加载辅助 ----
+
+fn parse_json_state(ctx: Int, src_st: Int) -> Bool {
+    return njson::parse(ctx + CTX_POOL, buf::state_data(src_st), buf::state_len(src_st), ctx + CTX_PS);
+}
+
+fn parse_json_bytes(ctx: Int, src: Int, src_len: Int) -> Bool {
+    return njson::parse(ctx + CTX_POOL, src, src_len, ctx + CTX_PS);
+}
+
+/// 载入包元数据 package.json 到 CTX_FILE 并解析到 CTX_POOL。
+/// 返回 0 成功；1 包不存在（not found）；2 元数据损坏；3 IO 失败。
+fn load_package(ctx: Int, name: Int, name_len: Int) -> Int {
+    path_build_package_file(ctx, name, name_len);
+    if (!path_exists(ctx)) {
+        return 1;
+    }
+    if (!path_read_into(ctx, ctx + CTX_FILE)) {
+        return 3;
+    }
+    if (!parse_json_state(ctx, ctx + CTX_FILE)) {
+        return 2;
+    }
+    if (!njson::root_is_object(ctx + CTX_POOL)) {
+        return 2;
+    }
+    return 0;
+}
+
+fn respond_package_load_error(ctx: Int, code: Int, name: Int, name_len: Int) -> Unit {
+    if (code == 1) {
+        respond_not_found_pkg(ctx, name, name_len);
+    } else if (code == 2) {
+        respond_error_lit(ctx, 500, "internal_error", "internal error: corrupted package metadata");
+    } else {
+        respond_error_lit(ctx, 500, "internal_error", "internal error: cannot read package metadata");
+    }
+    return;
+}
+
+/// 校验包名与版本参数（VersionMeta/Download 共用）；返回 true 表示校验通过。
+fn validate_name_and_version(ctx: Int, name: Int, name_len: Int, ver: Int, ver_len: Int) -> Bool {
+    if (!nval::is_valid_package_name(name, name_len)) {
+        respond_invalid_name(ctx, name, name_len);
+        return false;
+    }
+    if (!buf::range_eq_lit(ver, 0, ver_len, "latest")) {
+        if (!nval::is_valid_version(ver, ver_len)) {
+            respond_invalid_version(ctx, ver, ver_len);
+            return false;
+        }
+    }
+    return true;
+}
+
+/// 在已解析的包元数据中计算最高版本，写入 dst 状态；返回字节数。
+fn latest_version(ctx: Int, src: Int, src_len: Int, versions_node: Int, dst: Int, tmp: Int) -> Int {
+    buf::state_reset(dst);
+    let count = njson::child_count(ctx + CTX_POOL, versions_node);
+    var i = 0;
+    while (i < count) {
+        let node = njson::item_at(ctx + CTX_POOL, versions_node, i);
+        if (node >= 0) {
+            let cur_len = decode_or_empty(ctx, src, src_len, ctx + CTX_POOL, node, "version", tmp);
+            var better = i == 0;
+            if (!better) {
+                let cmp = nval::compare_versions(buf::state_data(tmp), cur_len, buf::state_data(dst), buf::state_len(dst));
+                if (cmp > 0) {
+                    better = true;
+                }
+            }
+            if (better) {
+                buf::state_reset(dst);
+                buf::state_put_bytes(dst, buf::state_data(tmp), cur_len);
+            }
+        }
+        i += 1;
+    }
+    return buf::state_len(dst);
+}
+
+/// 在当前已加载的包元数据中定位版本记录节点。
+/// 返回 0 找到（out_cell:+0 节点，+8 latest 标志 0/1）；1 包无版本（not found）；
+/// 2 未找到该版本（not found）；3 元数据缺少版本数组（500 内部错误）。
+fn find_version_node(ctx: Int, requested: Int, req_len: Int, out_cell: Int) -> Int {
+    let src = buf::state_data(ctx + CTX_FILE);
+    let src_len = buf::state_len(ctx + CTX_FILE);
+    let pool = ctx + CTX_POOL;
+    let root = 0;
+    let versions = njson::get_array_node(src, pool, root, "versions");
+    if (versions < 0) {
+        return 3;
+    }
+    let best = ctx + CTX_S11;
+    let tmp = ctx + CTX_S12;
+    let best_len = latest_version(ctx, src, src_len, versions, best, tmp);
+    var chosen_ptr = requested;
+    var chosen_len = req_len;
+    if (buf::range_eq_lit(requested, 0, req_len, "latest")) {
+        chosen_ptr = buf::state_data(best);
+        chosen_len = best_len;
+    }
+    if (chosen_len == 0) {
+        return 1;
+    }
+    let count = njson::child_count(pool, versions);
+    var i = 0;
+    while (i < count) {
+        let node = njson::item_at(pool, versions, i);
+        if (node >= 0) {
+            let vlen = decode_or_empty(ctx, src, src_len, pool, node, "version", tmp);
+            if (vlen == chosen_len && buf::bytes_equal(buf::state_data(tmp), chosen_ptr, chosen_len)) {
+                buf::cell_set(out_cell, 0, node);
+                var latest_flag = 0;
+                if (vlen == best_len && buf::bytes_equal(buf::state_data(tmp), buf::state_data(best), best_len)) {
+                    latest_flag = 1;
+                }
+                buf::cell_set(out_cell, 8, latest_flag);
+                return 0;
+            }
+        }
+        i += 1;
+    }
+    return 2;
+}
+
+/// 解析版本并输出版本 JSON 响应（VersionMeta）；出错时已写出错误响应。
+fn respond_resolved_version(ctx: Int, node: Int, latest_flag: Int) -> Unit {
+    let body = ctx + CTX_BODY_OUT;
+    buf::state_reset(body);
+    emit_version_fields(ctx, body, buf::state_data(ctx + CTX_FILE), buf::state_len(ctx + CTX_FILE), ctx + CTX_POOL, node, true, latest_flag == 1);
+    respond_json(ctx, 200);
+    return;
+}
+
+fn respond_resolve_error(ctx: Int, code: Int, name: Int, name_len: Int, ver: Int, ver_len: Int, req_ver: Int, req_ver_len: Int) -> Unit {
+    if (code == 1) {
+        // 包无版本：not found: package '<name>' has no versions
+        msg_reset(ctx);
+        msg_lit(ctx, "not found: package '");
+        msg_bytes(ctx, name, name_len);
+        msg_lit(ctx, "' has no versions");
+        respond_error_msg(ctx, 404, "not_found");
+    } else if (code == 2) {
+        // not found: version '<req>' of package '<name>'
+        msg_reset(ctx);
+        msg_lit(ctx, "not found: version '");
+        if (buf::range_eq_lit(req_ver, 0, req_ver_len, "latest")) {
+            msg_bytes(ctx, ver, ver_len);
+        } else {
+            msg_bytes(ctx, req_ver, req_ver_len);
+        }
+        msg_lit(ctx, "' of package '");
+        msg_bytes(ctx, name, name_len);
+        msg_lit(ctx, "'");
+        respond_error_msg(ctx, 404, "not_found");
+    } else {
+        respond_error_lit(ctx, 500, "internal_error", "internal error: corrupted package metadata");
+    }
+    return;
+}
+
+// ---- 健康检查 ----
+
+fn count_packages(ctx: Int) -> Int {
+    path_build_index(ctx);
+    if (!path_exists(ctx)) {
+        return 0;
+    }
+    if (!path_read_into(ctx, ctx + CTX_FILE)) {
+        return 0;
+    }
+    if (!parse_json_state(ctx, ctx + CTX_FILE)) {
+        return 0;
+    }
+    let src = buf::state_data(ctx + CTX_FILE);
+    let src_len = buf::state_len(ctx + CTX_FILE);
+    let pool = ctx + CTX_POOL;
+    let packages = njson::get_array_node(src, pool, 0, "packages");
+    if (packages < 0) {
+        return 0;
+    }
+    let count = njson::child_count(pool, packages);
+    let tmp = ctx + CTX_S12;
+    var total = 0;
+    var i = 0;
+    while (i < count) {
+        let node = njson::item_at(pool, packages, i);
+        if (node >= 0) {
+            if (njson::kind_of(pool, node) == njson::JSON_KIND_STRING) {
+                buf::state_reset(tmp);
+                buf::state_reserve(tmp, src_len + 1);
+                let vlen = njson::decode_string(src, pool, node, buf::state_data(tmp), buf::state_cap(tmp), ctx + CTX_TMP);
+                if (vlen > 0) {
+                    total += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    return total;
+}
+
+fn handle_health(ctx: Int) -> Int {
+    var elapsed = native_net::tick_ms() - buf::cell_get(ctx, CTX_STARTED);
+    if (elapsed < 0) {
+        elapsed = 0;
+    }
+    let count = count_packages(ctx);
+    let body = ctx + CTX_BODY_OUT;
+    buf::state_reset(body);
+    buf::state_put_lit(body, "{\"status\":\"ok\",\"service\":\"tailor-server\",\"version\":\"0.1.0\",\"packages\":");
+    buf::state_put_int(body, count);
+    buf::state_put_lit(body, ",\"uptime_ms\":");
+    buf::state_put_int(body, elapsed);
+    buf::state_put_lit(body, "}");
+    respond_json(ctx, 200);
+    return 200;
+}
+
+// ---- 查询端点 ----
+
+fn handle_list_packages(ctx: Int, req: Int, qs: Int, qe: Int) -> Int {
+    // 读取 q 参数并 trim。
+    let q_st = ctx + CTX_S1;
+    query_get_into(ctx, req, qs, qe, "q", q_st);
+    buf::trim_range(buf::state_data(q_st), 0, buf::state_len(q_st), ctx + CTX_TMP);
+    let q_start = buf::cell_get(ctx + CTX_TMP, 0);
+    let q_end = buf::cell_get(ctx + CTX_TMP, 8);
+    let q_len = q_end - q_start;
+    let q_ptr = buf::state_data(q_st) + q_start;
+    // 收集索引中的包名（保持顺序）。
+    let names_st = ctx + CTX_NAMES;
+    let names_idx = ctx + CTX_NAMES_IDX;
+    buf::state_reset(names_st);
+    buf::state_reset(names_idx);
+    path_build_index(ctx);
+    if (path_exists(ctx)) {
+        if (!path_read_into(ctx, ctx + CTX_FILE)) {
+            respond_error_lit(ctx, 500, "internal_error", "internal error: cannot read package index");
+            return 500;
+        }
+        if (!parse_json_state(ctx, ctx + CTX_FILE)) {
+            respond_error_lit(ctx, 500, "internal_error", "internal error: corrupted package index");
+            return 500;
+        }
+        let isrc = buf::state_data(ctx + CTX_FILE);
+        let isrc_len = buf::state_len(ctx + CTX_FILE);
+        let pool = ctx + CTX_POOL;
+        let packages = njson::get_array_node(isrc, pool, 0, "packages");
+        if (packages < 0) {
+            respond_error_lit(ctx, 500, "internal_error", "internal error: corrupted package index");
+            return 500;
+        }
+        let cnt = njson::child_count(pool, packages);
+        let tmp = ctx + CTX_S12;
+        var i = 0;
+        while (i < cnt) {
+            let node = njson::item_at(pool, packages, i);
+            if (node >= 0 && njson::kind_of(pool, node) == njson::JSON_KIND_STRING) {
+                buf::state_reset(tmp);
+                buf::state_reserve(tmp, isrc_len + 1);
+                let vlen = njson::decode_string(isrc, pool, node, buf::state_data(tmp), buf::state_cap(tmp), ctx + CTX_TMP);
+                if (vlen > 0) {
+                    let off = buf::state_len(names_st);
+                    buf::state_put_bytes(names_st, buf::state_data(tmp), vlen);
+                    let pair_off = buf::state_len(names_idx);
+                    buf::state_reserve(names_idx, 16);
+                    buf::state_cell_set(names_idx, pair_off, off);
+                    buf::state_cell_set(names_idx, pair_off + 8, vlen);
+                    buf::state_set_len(names_idx, pair_off + 16);
+                }
+            }
+            i += 1;
+        }
+    }
+    let body = ctx + CTX_BODY_OUT;
+    buf::state_reset(body);
+    buf::state_put_lit(body, "{\"total\":");
+    // 先收集待输出项到临时状态，再写 total（或计算后回填）。
+    let items_st = ctx + CTX_S11;
+    buf::state_reset(items_st);
+    var total = 0;
+    let name_count = buf::state_len(names_idx) / 16;
+    var j = 0;
+    while (j < name_count) {
+        let off = buf::state_cell_get(names_idx, j * 16);
+        let nlen = buf::state_cell_get(names_idx, j * 16 + 8);
+        let name_ptr = buf::state_data(names_st) + off;
+        let load_code = load_package(ctx, name_ptr, nlen);
+        if (load_code != 0) {
+            if (load_code == 1) {
+                msg_reset(ctx);
+                msg_lit(ctx, "not found: package '");
+                msg_bytes(ctx, name_ptr, nlen);
+                msg_lit(ctx, "'");
+                respond_error_msg(ctx, 500, "internal_error");
+            } else if (load_code == 2) {
+                respond_error_lit(ctx, 500, "internal_error", "internal error: corrupted package metadata");
+            } else {
+                respond_error_lit(ctx, 500, "internal_error", "internal error: cannot read package metadata");
+            }
+            return 500;
+        }
+        let psrc = buf::state_data(ctx + CTX_FILE);
+        let psrc_len = buf::state_len(ctx + CTX_FILE);
+        let pool = ctx + CTX_POOL;
+        let versions = njson::get_array_node(psrc, pool, 0, "versions");
+        if (versions < 0) {
+            respond_error_lit(ctx, 500, "internal_error", "internal error: corrupted package metadata");
+            return 500;
+        }
+        let pkg_name_st = ctx + CTX_S2;
+        let desc_st = ctx + CTX_S3;
+        let nlen2 = decode_or_empty(ctx, psrc, psrc_len, pool, 0, "name", pkg_name_st);
+        let dlen = decode_or_empty(ctx, psrc, psrc_len, pool, 0, "description", desc_st);
+        var matched = q_len == 0;
+        if (!matched) {
+            if (buf::contains_ignore_case(buf::state_data(pkg_name_st), nlen2, q_ptr, q_len)) {
+                matched = true;
+            } else if (buf::contains_ignore_case(buf::state_data(desc_st), dlen, q_ptr, q_len)) {
+                matched = true;
+            }
+        }
+        if (matched) {
+            let latest_st = ctx + CTX_S4;
+            let latest_len = latest_version(ctx, psrc, psrc_len, versions, latest_st, ctx + CTX_S5);
+            let version_count = njson::child_count(pool, versions);
+            if (total > 0) {
+                buf::state_put_u8(items_st, 44);
+            }
+            buf::state_put_lit(items_st, "{\"name\":");
+            buf::state_put_json_string(items_st, buf::state_data(pkg_name_st), nlen2);
+            buf::state_put_lit(items_st, ",\"description\":");
+            buf::state_put_json_string(items_st, buf::state_data(desc_st), dlen);
+            buf::state_put_lit(items_st, ",\"latest\":");
+            buf::state_put_json_string(items_st, buf::state_data(latest_st), latest_len);
+            buf::state_put_lit(items_st, ",\"version_count\":");
+            buf::state_put_int(items_st, version_count);
+            buf::state_put_lit(items_st, "}");
+            total += 1;
+        }
+        j += 1;
+    }
+    buf::state_put_int(body, total);
+    buf::state_put_lit(body, ",\"packages\":[");
+    buf::state_put_bytes(body, buf::state_data(items_st), buf::state_len(items_st));
+    buf::state_put_lit(body, "]}");
+    respond_json(ctx, 200);
+    return 200;
+}
+
+fn handle_package_detail(ctx: Int, name: Int, name_len: Int) -> Int {
+    if (!nval::is_valid_package_name(name, name_len)) {
+        respond_invalid_name(ctx, name, name_len);
+        return 400;
+    }
+    let load_code = load_package(ctx, name, name_len);
+    if (load_code != 0) {
+        respond_package_load_error(ctx, load_code, name, name_len);
+        if (load_code == 1) {
+            return 404;
+        }
+        return 500;
+    }
+    let src = buf::state_data(ctx + CTX_FILE);
+    let src_len = buf::state_len(ctx + CTX_FILE);
+    let pool = ctx + CTX_POOL;
+    let versions = njson::get_array_node(src, pool, 0, "versions");
+    if (versions < 0) {
+        respond_error_lit(ctx, 500, "internal_error", "internal error: corrupted package metadata");
+        return 500;
+    }
+    let count = njson::child_count(pool, versions);
+    // 建立版本字符串表与排序索引（SemVer 降序、稳定）。
+    let vs_data = ctx + CTX_VS_DATA;
+    let vs_idx = ctx + CTX_VS_IDX;
+    let order = ctx + CTX_ORDER;
+    buf::state_reset(vs_data);
+    buf::state_reset(vs_idx);
+    buf::state_reset(order);
+    var i = 0;
+    while (i < count) {
+        let node = njson::item_at(pool, versions, i);
+        let off = buf::state_len(vs_data);
+        var vlen = 0;
+        if (node >= 0) {
+            vlen = decode_or_empty(ctx, src, src_len, pool, node, "version", ctx + CTX_S12);
+            if (vlen > 0) {
+                buf::state_put_bytes(vs_data, buf::state_data(ctx + CTX_S12), vlen);
+            }
+        }
+        buf::state_reserve(vs_idx, 16);
+        let pair_off = buf::state_len(vs_idx);
+        buf::state_cell_set(vs_idx, pair_off, off);
+        buf::state_cell_set(vs_idx, pair_off + 8, vlen);
+        buf::state_set_len(vs_idx, pair_off + 16);
+        buf::state_reserve(order, 8);
+        let o_off = buf::state_len(order);
+        buf::state_cell_set(order, o_off, i);
+        buf::state_set_len(order, o_off + 8);
+        i += 1;
+    }
+    // 插入排序：按版本字符串降序（相等保持原顺序）。
+    var k = 1;
+    while (k < count) {
+        let key_idx = buf::state_cell_get(order, k * 8);
+        let key_ptr = buf::state_data(vs_data) + buf::state_cell_get(vs_idx, key_idx * 16);
+        let key_len = buf::state_cell_get(vs_idx, key_idx * 16 + 8);
+        var j = k - 1;
+        var place = k;
+        var shifting = true;
+        while (j >= 0 && shifting) {
+            let cur_idx = buf::state_cell_get(order, j * 8);
+            let cur_ptr = buf::state_data(vs_data) + buf::state_cell_get(vs_idx, cur_idx * 16);
+            let cur_len = buf::state_cell_get(vs_idx, cur_idx * 16 + 8);
+            let cmp = nval::compare_versions(cur_ptr, cur_len, key_ptr, key_len);
+            if (cmp < 0) {
+                buf::state_cell_set(order, (j + 1) * 8, cur_idx);
+                place = j;
+                j -= 1;
+            } else {
+                shifting = false;
+            }
+        }
+        buf::state_cell_set(order, place * 8, key_idx);
+        k += 1;
+    }
+    var latest_ptr = buf::state_data(vs_data);
+    var latest_len = 0;
+    if (count > 0) {
+        let top_idx = buf::state_cell_get(order, 0);
+        latest_len = buf::state_cell_get(vs_idx, top_idx * 16 + 8);
+        latest_ptr = buf::state_data(vs_data) + buf::state_cell_get(vs_idx, top_idx * 16);
+    }
+    let body = ctx + CTX_BODY_OUT;
+    buf::state_reset(body);
+    let pkg_name_st = ctx + CTX_S2;
+    let desc_st = ctx + CTX_S3;
+    let nlen = decode_or_empty(ctx, src, src_len, pool, 0, "name", pkg_name_st);
+    let dlen = decode_or_empty(ctx, src, src_len, pool, 0, "description", desc_st);
+    buf::state_put_lit(body, "{\"name\":");
+    buf::state_put_json_string(body, buf::state_data(pkg_name_st), nlen);
+    buf::state_put_lit(body, ",\"description\":");
+    buf::state_put_json_string(body, buf::state_data(desc_st), dlen);
+    buf::state_put_lit(body, ",\"latest\":");
+    buf::state_put_json_string(body, latest_ptr, latest_len);
+    buf::state_put_lit(body, ",\"version_count\":");
+    buf::state_put_int(body, count);
+    buf::state_put_lit(body, ",\"versions\":[");
+    var out_i = 0;
+    while (out_i < count) {
+        if (out_i > 0) {
+            buf::state_put_u8(body, 44);
+        }
+        let orig_idx = buf::state_cell_get(order, out_i * 8);
+        let node = njson::item_at(pool, versions, orig_idx);
+        let v_off = buf::state_cell_get(vs_idx, orig_idx * 16);
+        let v_len = buf::state_cell_get(vs_idx, orig_idx * 16 + 8);
+        var latest_flag = false;
+        if (v_len == latest_len && buf::bytes_equal(buf::state_data(vs_data) + v_off, latest_ptr, latest_len)) {
+            latest_flag = true;
+        }
+        emit_version_fields(ctx, body, src, src_len, pool, node, true, latest_flag);
+        out_i += 1;
+    }
+    buf::state_put_lit(body, "]}");
+    respond_json(ctx, 200);
+    return 200;
+}
+
+fn handle_version_meta(ctx: Int, name: Int, name_len: Int, ver: Int, ver_len: Int) -> Int {
+    if (!validate_name_and_version(ctx, name, name_len, ver, ver_len)) {
+        return 400;
+    }
+    let load_code = load_package(ctx, name, name_len);
+    if (load_code != 0) {
+        respond_package_load_error(ctx, load_code, name, name_len);
+        if (load_code == 1) {
+            return 404;
+        }
+        return 500;
+    }
+    let out_cell = ctx + CTX_CELL;
+    let code = find_version_node(ctx, ver, ver_len, out_cell);
+    if (code != 0) {
+        respond_resolve_error(ctx, code, name, name_len, ver, ver_len, ver, ver_len);
+        if (code == 3) {
+            return 500;
+        }
+        return 404;
+    }
+    let node = buf::cell_get(out_cell, 0);
+    let latest_flag = buf::cell_get(out_cell, 8);
+    respond_resolved_version(ctx, node, latest_flag);
+    return 200;
+}
+
+// ---- 下载 ----
+
+fn query_trimmed(ctx: Int, req: Int, qs: Int, qe: Int, key: String, st_off: Int) -> Unit {
+    let st = ctx + st_off;
+    query_get_into(ctx, req, qs, qe, key, st);
+    buf::trim_range(buf::state_data(st), 0, buf::state_len(st), ctx + CTX_TMP);
+    let start = buf::cell_get(ctx + CTX_TMP, 0);
+    let end = buf::cell_get(ctx + CTX_TMP, 8);
+    // 重排到状态开头，并把长度改为 trim 后的长度。
+    let data = buf::state_data(st);
+    let len = end - start;
+    var i = 0;
+    while (i < len) {
+        buf::put_u8(data, i, buf::byte_at(data, start + i));
+        i += 1;
+    }
+    buf::state_set_len(st, len);
+    return;
+}
+
+fn read_package_file_for_record(ctx: Int, rec_name: Int, rec_name_len: Int, rec_ver: Int, rec_ver_len: Int, rec_fname: Int, rec_fname_len: Int) -> Int {
+    path_build_version_file(ctx, rec_name, rec_name_len, rec_ver, rec_ver_len, rec_fname, rec_fname_len);
+    if (!path_exists(ctx)) {
+        return 1;
+    }
+    if (!path_read_into(ctx, ctx + CTX_FILE)) {
+        return 2;
+    }
+    return 0;
+}
+
+fn handle_download(ctx: Int, req: Int, qs: Int, qe: Int, name: Int, name_len: Int, req_ver: Int, req_ver_len: Int) -> Int {
+    if (!validate_name_and_version(ctx, name, name_len, req_ver, req_ver_len)) {
+        return 400;
+    }
+    query_trimmed(ctx, req, qs, qe, "encoding", CTX_S1);
+    query_trimmed(ctx, req, qs, qe, "offset", CTX_S2);
+    query_trimmed(ctx, req, qs, qe, "limit", CTX_S3);
+    let enc_st = ctx + CTX_S1;
+    let off_st = ctx + CTX_S2;
+    let lim_st = ctx + CTX_S3;
+    let load_code = load_package(ctx, name, name_len);
+    if (load_code != 0) {
+        respond_package_load_error(ctx, load_code, name, name_len);
+        if (load_code == 1) {
+            return 404;
+        }
+        return 500;
+    }
+    let out_cell = ctx + CTX_CELL;
+    let find_code = find_version_node(ctx, req_ver, req_ver_len, out_cell);
+    if (find_code != 0) {
+        respond_resolve_error(ctx, find_code, name, name_len, req_ver, req_ver_len, req_ver, req_ver_len);
+        if (find_code == 3) {
+            return 500;
+        }
+        return 404;
+    }
+    let rec_node = buf::cell_get(out_cell, 0);
+    // 记录字段解码到暂存槽：S4=name, S5=version, S6=filename, S7=crc32。
+    let src = buf::state_data(ctx + CTX_FILE);
+    let src_len = buf::state_len(ctx + CTX_FILE);
+    let pool = ctx + CTX_POOL;
+    let rec_name_st = ctx + CTX_S4;
+    let rec_ver_st = ctx + CTX_S5;
+    let rec_file_st = ctx + CTX_S6;
+    let rec_crc_st = ctx + CTX_S7;
+    let rec_name_len = decode_or_empty(ctx, src, src_len, pool, rec_node, "name", rec_name_st);
+    let rec_ver_len = decode_or_empty(ctx, src, src_len, pool, rec_node, "version", rec_ver_st);
+    let rec_file_len = decode_or_empty(ctx, src, src_len, pool, rec_node, "filename", rec_file_st);
+    let rec_crc_len = decode_or_empty(ctx, src, src_len, pool, rec_node, "crc32", rec_crc_st);
+    let rec_size = field_int(ctx, src, src_len, pool, rec_node, "size");
+    let is_b64 = buf::range_eq_lit(buf::state_data(enc_st), 0, buf::state_len(enc_st), "base64");
+    let enc_len = buf::state_len(enc_st);
+    if (is_b64) {
+        var offset = 0;
+        if (buf::state_len(off_st) > 0) {
+            if (!buf::parse_int_range(buf::state_data(off_st), 0, buf::state_len(off_st), ctx + CTX_TMP)) {
+                msg_reset(ctx);
+                msg_lit(ctx, "invalid offset: '");
+                msg_bytes(ctx, buf::state_data(off_st), buf::state_len(off_st));
+                msg_lit(ctx, "'");
+                respond_error_msg(ctx, 400, "invalid_argument");
+                return 400;
+            }
+            offset = buf::cell_get(ctx + CTX_TMP, 0);
+        }
+        if (offset < 0 || offset > rec_size) {
+            msg_reset(ctx);
+            msg_lit(ctx, "offset ");
+            msg_u(ctx, offset);
+            msg_lit(ctx, " is out of range 0..");
+            msg_u(ctx, rec_size);
+            respond_error_msg(ctx, 400, "invalid_argument");
+            return 400;
+        }
+        var limit = rec_size - offset;
+        if (buf::state_len(lim_st) > 0) {
+            if (!buf::parse_int_range(buf::state_data(lim_st), 0, buf::state_len(lim_st), ctx + CTX_TMP)) {
+                msg_reset(ctx);
+                msg_lit(ctx, "invalid limit: '");
+                msg_bytes(ctx, buf::state_data(lim_st), buf::state_len(lim_st));
+                msg_lit(ctx, "'");
+                respond_error_msg(ctx, 400, "invalid_argument");
+                return 400;
+            }
+            limit = buf::cell_get(ctx + CTX_TMP, 0);
+        }
+        if (limit <= 0) {
+            respond_error_lit(ctx, 400, "invalid_argument", "limit must be positive");
+            return 400;
+        }
+        var end = offset + limit;
+        if (end > rec_size) {
+            end = rec_size;
+        }
+        let read_code = read_package_file_for_record(ctx, buf::state_data(rec_name_st), rec_name_len, buf::state_data(rec_ver_st), rec_ver_len, buf::state_data(rec_file_st), rec_file_len);
+        if (read_code != 0) {
+            if (read_code == 1) {
+                msg_reset(ctx);
+                msg_lit(ctx, "not found: package file for '");
+                msg_bytes(ctx, buf::state_data(rec_name_st), rec_name_len);
+                msg_lit(ctx, "@");
+                msg_bytes(ctx, buf::state_data(rec_ver_st), rec_ver_len);
+                msg_lit(ctx, "'");
+                respond_error_msg(ctx, 404, "not_found");
+                return 404;
+            }
+            respond_error_lit(ctx, 500, "internal_error", "internal error: cannot read package file");
+            return 500;
+        }
+        let file_len = buf::state_len(ctx + CTX_FILE);
+        var actual_end = end;
+        if (actual_end > file_len) {
+            actual_end = file_len;
+        }
+        let count = end - offset;
+        let body = ctx + CTX_BODY_OUT;
+        buf::state_reset(body);
+        buf::state_put_lit(body, "{\"name\":");
+        buf::state_put_json_string(body, buf::state_data(rec_name_st), rec_name_len);
+        buf::state_put_lit(body, ",\"version\":");
+        buf::state_put_json_string(body, buf::state_data(rec_ver_st), rec_ver_len);
+        buf::state_put_lit(body, ",\"filename\":");
+        buf::state_put_json_string(body, buf::state_data(rec_file_st), rec_file_len);
+        buf::state_put_lit(body, ",\"size\":");
+        buf::state_put_int(body, rec_size);
+        buf::state_put_lit(body, ",\"crc32\":");
+        buf::state_put_json_string(body, buf::state_data(rec_crc_st), rec_crc_len);
+        buf::state_put_lit(body, ",\"encoding\":\"base64\",\"offset\":");
+        buf::state_put_int(body, offset);
+        buf::state_put_lit(body, ",\"count\":");
+        buf::state_put_int(body, count);
+        buf::state_put_lit(body, ",\"total\":");
+        buf::state_put_int(body, rec_size);
+        buf::state_put_lit(body, ",\"data\":\"");
+        let enc_bytes = actual_end - offset;
+        if (offset < file_len && enc_bytes > 0) {
+            nval::base64_encode_into(buf::state_data(ctx + CTX_FILE) + offset, enc_bytes, body);
+        }
+        buf::state_put_lit(body, "\"}");
+        respond_json(ctx, 200);
+        return 200;
+    }
+    if (enc_len == 0 || buf::range_eq_lit(buf::state_data(enc_st), 0, enc_len, "raw")) {
+        if (buf::state_len(off_st) > 0 || buf::state_len(lim_st) > 0) {
+            respond_error_lit(ctx, 400, "invalid_argument", "offset/limit are only supported with encoding=base64");
+            return 400;
+        }
+        let read_code = read_package_file_for_record(ctx, buf::state_data(rec_name_st), rec_name_len, buf::state_data(rec_ver_st), rec_ver_len, buf::state_data(rec_file_st), rec_file_len);
+        if (read_code != 0) {
+            if (read_code == 1) {
+                msg_reset(ctx);
+                msg_lit(ctx, "not found: package file for '");
+                msg_bytes(ctx, buf::state_data(rec_name_st), rec_name_len);
+                msg_lit(ctx, "@");
+                msg_bytes(ctx, buf::state_data(rec_ver_st), rec_ver_len);
+                msg_lit(ctx, "'");
+                respond_error_msg(ctx, 404, "not_found");
+                return 404;
+            }
+            respond_error_lit(ctx, 500, "internal_error", "internal error: cannot read package file");
+            return 500;
+        }
+        let file_st = ctx + CTX_FILE;
+        out_reset_head(ctx, 200, "application/octet-stream");
+        // Content-Disposition: attachment; filename="<filename>"
+        let cd = ctx + CTX_MSG;
+        buf::state_reset(cd);
+        buf::state_put_lit(cd, "attachment; filename=\"");
+        buf::state_put_bytes(cd, buf::state_data(rec_file_st), rec_file_len);
+        buf::state_put_lit(cd, "\"");
+        out_header(ctx, "Content-Disposition", buf::state_data(cd), buf::state_len(cd));
+        out_header(ctx, "X-Checksum-CRC32", buf::state_data(rec_crc_st), rec_crc_len);
+        out_finish(ctx, buf::state_data(file_st), buf::state_len(file_st));
+        return 200;
+    }
+    msg_reset(ctx);
+    msg_lit(ctx, "unsupported encoding: '");
+    msg_bytes(ctx, buf::state_data(enc_st), enc_len);
+    msg_lit(ctx, "'");
+    respond_error_msg(ctx, 400, "invalid_argument");
+    return 400;
+}
+
+// ---- 删除版本 ----
+
+fn version_matches(ctx: Int, src: Int, src_len: Int, pool: Int, node: Int, ver: Int, ver_len: Int) -> Bool {
+    let tmp = ctx + CTX_JSCRATCH;
+    let vlen = decode_or_empty(ctx, src, src_len, pool, node, "version", tmp);
+    return vlen == ver_len && buf::bytes_equal(buf::state_data(tmp), ver, ver_len);
+}
+
+/// 写入索引文件（names 列表：数据状态 + 索引状态），按字节序排序。
+fn save_index_from_list(ctx: Int, names_st: Int, names_idx: Int) -> Bool {
+    path_build_index(ctx);
+    let out = ctx + CTX_S11;
+    buf::state_reset(out);
+    buf::state_put_lit(out, "{\"packages\":[");
+    let count = buf::state_len(names_idx) / 16;
+    // 简单插入排序（按名称字节序升序）。
+    let sorted = ctx + CTX_ORDER;
+    buf::state_reset(sorted);
+    var i = 0;
+    while (i < count) {
+        buf::state_reserve(sorted, 8);
+        let o_off = buf::state_len(sorted);
+        buf::state_cell_set(sorted, o_off, i);
+        buf::state_set_len(sorted, o_off + 8);
+        i += 1;
+    }
+    var k = 1;
+    while (k < count) {
+        let key_idx = buf::state_cell_get(sorted, k * 8);
+        let key_ptr = buf::state_data(names_st) + buf::state_cell_get(names_idx, key_idx * 16);
+        let key_len = buf::state_cell_get(names_idx, key_idx * 16 + 8);
+        var j = k - 1;
+        var place = k;
+        var shifting = true;
+        while (j >= 0 && shifting) {
+            let cur_idx = buf::state_cell_get(sorted, j * 8);
+            let cur_ptr = buf::state_data(names_st) + buf::state_cell_get(names_idx, cur_idx * 16);
+            let cur_len = buf::state_cell_get(names_idx, cur_idx * 16 + 8);
+            let cmp = compare_bytes(cur_ptr, cur_len, key_ptr, key_len);
+            if (cmp > 0) {
+                buf::state_cell_set(sorted, (j + 1) * 8, cur_idx);
+                place = j;
+                j -= 1;
+            } else {
+                shifting = false;
+            }
+        }
+        buf::state_cell_set(sorted, place * 8, key_idx);
+        k += 1;
+    }
+    var out_i = 0;
+    while (out_i < count) {
+        if (out_i > 0) {
+            buf::state_put_u8(out, 44);
+        }
+        let idx = buf::state_cell_get(sorted, out_i * 8);
+        let ptr = buf::state_data(names_st) + buf::state_cell_get(names_idx, idx * 16);
+        let len = buf::state_cell_get(names_idx, idx * 16 + 8);
+        buf::state_put_json_string(out, ptr, len);
+        out_i += 1;
+    }
+    buf::state_put_lit(out, "]}");
+    path_build_packages_root(ctx);
+    path_ensure_dir(ctx);
+    path_build_index(ctx);
+    return path_write_from(ctx, buf::state_data(out), buf::state_len(out));
+}
+
+fn compare_bytes(a: Int, a_len: Int, b: Int, b_len: Int) -> Int {
+    var i = 0;
+    while (i < a_len && i < b_len) {
+        let x = buf::byte_at(a, i);
+        let y = buf::byte_at(b, i);
+        if (x < y) {
+            return -1;
+        }
+        if (x > y) {
+            return 1;
+        }
+        i += 1;
+    }
+    if (a_len < b_len) {
+        return -1;
+    }
+    if (a_len > b_len) {
+        return 1;
+    }
+    return 0;
+}
+
+/// 读取索引并构建名称列表到 names_st / names_idx；失败返回 false。
+fn build_index_names(ctx: Int, names_st: Int, names_idx: Int) -> Bool {
+    buf::state_reset(names_st);
+    buf::state_reset(names_idx);
+    path_build_index(ctx);
+    if (!path_exists(ctx)) {
+        return true;
+    }
+    if (!path_read_into(ctx, ctx + CTX_FILE)) {
+        return false;
+    }
+    let isrc = buf::state_data(ctx + CTX_FILE);
+    let isrc_len = buf::state_len(ctx + CTX_FILE);
+    if (!parse_json_state(ctx, ctx + CTX_FILE)) {
+        return false;
+    }
+    let pool = ctx + CTX_POOL;
+    let packages = njson::get_array_node(isrc, pool, 0, "packages");
+    if (packages < 0) {
+        return false;
+    }
+    let cnt = njson::child_count(pool, packages);
+    let tmp = ctx + CTX_S12;
+    var i = 0;
+    while (i < cnt) {
+        let node = njson::item_at(pool, packages, i);
+        if (node >= 0 && njson::kind_of(pool, node) == njson::JSON_KIND_STRING) {
+            buf::state_reset(tmp);
+            buf::state_reserve(tmp, isrc_len + 1);
+            let vlen = njson::decode_string(isrc, pool, node, buf::state_data(tmp), buf::state_cap(tmp), ctx + CTX_TMP);
+            if (vlen > 0) {
+                let off = buf::state_len(names_st);
+                buf::state_put_bytes(names_st, buf::state_data(tmp), vlen);
+                let pair_off = buf::state_len(names_idx);
+                buf::state_reserve(names_idx, 16);
+                buf::state_cell_set(names_idx, pair_off, off);
+                buf::state_cell_set(names_idx, pair_off + 8, vlen);
+                buf::state_set_len(names_idx, pair_off + 16);
+            }
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn handle_delete_version(ctx: Int, req: Int, req_len: Int, name: Int, name_len: Int, ver: Int, ver_len: Int) -> Int {
+    if (!header_authorized(ctx, req, req_len)) {
+        respond_unauthorized(ctx);
+        return 401;
+    }
+    if (!nval::is_valid_package_name(name, name_len)) {
+        respond_invalid_name(ctx, name, name_len);
+        return 400;
+    }
+    if (buf::range_eq_lit(ver, 0, ver_len, "latest") || !nval::is_valid_version(ver, ver_len)) {
+        respond_invalid_version(ctx, ver, ver_len);
+        return 400;
+    }
+    let load_code = load_package(ctx, name, name_len);
+    if (load_code != 0) {
+        respond_package_load_error(ctx, load_code, name, name_len);
+        if (load_code == 1) {
+            return 404;
+        }
+        return 500;
+    }
+    let src = buf::state_data(ctx + CTX_FILE);
+    let src_len = buf::state_len(ctx + CTX_FILE);
+    let pool = ctx + CTX_POOL;
+    let versions = njson::get_array_node(src, pool, 0, "versions");
+    if (versions < 0) {
+        respond_error_lit(ctx, 500, "internal_error", "internal error: corrupted package metadata");
+        return 500;
+    }
+    let count = njson::child_count(pool, versions);
+    var target_idx = 0 - 1;
+    var remaining = 0;
+    var i = 0;
+    while (i < count) {
+        let node = njson::item_at(pool, versions, i);
+        if (node >= 0 && version_matches(ctx, src, src_len, pool, node, ver, ver_len)) {
+            target_idx = i;
+        } else {
+            remaining += 1;
+        }
+        i += 1;
+    }
+    if (target_idx < 0) {
+        msg_reset(ctx);
+        msg_lit(ctx, "not found: version '");
+        msg_bytes(ctx, ver, ver_len);
+        msg_lit(ctx, "' of package '");
+        msg_bytes(ctx, name, name_len);
+        msg_lit(ctx, "'");
+        respond_error_msg(ctx, 404, "not_found");
+        return 404;
+    }
+    // 删除版本文件与目录（使用记录中的 name/version/filename）。
+    let target_node = njson::item_at(pool, versions, target_idx);
+    let rec_name_st = ctx + CTX_S4;
+    let rec_ver_st = ctx + CTX_S5;
+    let rec_file_st = ctx + CTX_S6;
+    let rec_name_len = decode_or_empty(ctx, src, src_len, pool, target_node, "name", rec_name_st);
+    let rec_ver_len = decode_or_empty(ctx, src, src_len, pool, target_node, "version", rec_ver_st);
+    let rec_file_len = decode_or_empty(ctx, src, src_len, pool, target_node, "filename", rec_file_st);
+    path_build_version_file(ctx, name, name_len, ver, ver_len, buf::state_data(rec_file_st), rec_file_len);
+    if (path_exists(ctx)) {
+        path_rm_file(ctx);
+    }
+    path_build_version_dir(ctx, name, name_len, ver, ver_len);
+    if (path_is_dir(ctx)) {
+        path_rm_dir(ctx);
+    }
+    if (remaining == 0) {
+        path_build_package_file(ctx, name, name_len);
+        if (path_exists(ctx)) {
+            path_rm_file(ctx);
+        }
+        path_build_package_dir(ctx, name, name_len);
+        path_push_lit(ctx, "/versions");
+        if (path_is_dir(ctx)) {
+            path_rm_dir(ctx);
+        }
+        path_build_package_dir(ctx, name, name_len);
+        if (path_is_dir(ctx)) {
+            path_rm_dir(ctx);
+        }
+        // index_remove(name)
+        let names_st = ctx + CTX_NAMES;
+        let names_idx = ctx + CTX_NAMES_IDX;
+        if (build_index_names(ctx, names_st, names_idx)) {
+            let out_names = ctx + CTX_S8;
+            let out_idx = ctx + CTX_S9;
+            buf::state_reset(out_names);
+            buf::state_reset(out_idx);
+            let total = buf::state_len(names_idx) / 16;
+            var n_i = 0;
+            while (n_i < total) {
+                let off = buf::state_cell_get(names_idx, n_i * 16);
+                let nlen = buf::state_cell_get(names_idx, n_i * 16 + 8);
+                let ptr = buf::state_data(names_st) + off;
+                let same = nlen == name_len && buf::bytes_equal(ptr, name, name_len);
+                if (!same) {
+                    let noff = buf::state_len(out_names);
+                    buf::state_put_bytes(out_names, ptr, nlen);
+                    let poff = buf::state_len(out_idx);
+                    buf::state_reserve(out_idx, 16);
+                    buf::state_cell_set(out_idx, poff, noff);
+                    buf::state_cell_set(out_idx, poff + 8, nlen);
+                    buf::state_set_len(out_idx, poff + 16);
+                }
+                n_i += 1;
+            }
+            if (!save_index_from_list(ctx, out_names, out_idx)) {
+                respond_error_lit(ctx, 500, "internal_error", "internal error: cannot save package index");
+                return 500;
+            }
+        } else {
+            // 索引损坏时按原逻辑仍写回（load_index 出错会报 500）；这里简化报 500。
+            respond_error_lit(ctx, 500, "internal_error", "internal error: corrupted package index");
+            return 500;
+        }
+    } else {
+        // 重写 package.json（保留其余版本）。
+        let body = ctx + CTX_S11;
+        buf::state_reset(body);
+        let pkg_name_st = ctx + CTX_S7;
+        let desc_st = ctx + CTX_S8;
+        let pn_len = decode_or_empty(ctx, src, src_len, pool, 0, "name", pkg_name_st);
+        let pd_len = decode_or_empty(ctx, src, src_len, pool, 0, "description", desc_st);
+        buf::state_put_lit(body, "{\"name\":");
+        buf::state_put_json_string(body, buf::state_data(pkg_name_st), pn_len);
+        buf::state_put_lit(body, ",\"description\":");
+        buf::state_put_json_string(body, buf::state_data(desc_st), pd_len);
+        buf::state_put_lit(body, ",\"versions\":[");
+        var emitted = 0;
+        var v_i = 0;
+        while (v_i < count) {
+            if (v_i != target_idx) {
+                let node = njson::item_at(pool, versions, v_i);
+                if (emitted > 0) {
+                    buf::state_put_u8(body, 44);
+                }
+                emit_version_fields(ctx, body, src, src_len, pool, node, false, false);
+                emitted += 1;
+            }
+            v_i += 1;
+        }
+        buf::state_put_lit(body, "]}");
+        path_build_package_file(ctx, name, name_len);
+        path_ensure_dir(ctx);
+        if (!path_write_from(ctx, buf::state_data(body), buf::state_len(body))) {
+            respond_error_lit(ctx, 500, "internal_error", "internal error: cannot save package metadata");
+            return 500;
+        }
+    }
+    let body = ctx + CTX_BODY_OUT;
+    buf::state_reset(body);
+    buf::state_put_lit(body, "{\"name\":");
+    buf::state_put_json_string(body, name, name_len);
+    buf::state_put_lit(body, ",\"version\":");
+    buf::state_put_json_string(body, ver, ver_len);
+    buf::state_put_lit(body, ",\"deleted\":true,\"remaining_versions\":");
+    buf::state_put_int(body, remaining);
+    buf::state_put_lit(body, "}");
+    respond_json(ctx, 200);
+    return 200;
+}
+
+// ---- 上传会话 ----
+
+/// 读取上传会话 session.json，字段解码到暂存槽：S1=id,S2=name,S3=version,S4=description；
+/// chunk_count 写入 out_cell（+0）。返回 0 成功；1 会话不存在；2 读取失败。
+fn load_session(ctx: Int, upload_id: Int, upload_id_len: Int, out_cell: Int) -> Int {
+    path_build_session_file(ctx, upload_id, upload_id_len);
+    if (!path_exists(ctx)) {
+        return 1;
+    }
+    if (!path_read_into(ctx, ctx + CTX_S10)) {
+        return 2;
+    }
+    let src = buf::state_data(ctx + CTX_S10);
+    let src_len = buf::state_len(ctx + CTX_S10);
+    let ok_parse = parse_json_state(ctx, ctx + CTX_S10);
+    let pool = ctx + CTX_POOL;
+    var id_len = 0;
+    var name_len = 0;
+    var ver_len = 0;
+    var desc_len = 0;
+    var chunk_count = 0;
+    if (ok_parse && njson::root_is_object(pool)) {
+        id_len = decode_or_empty(ctx, src, src_len, pool, 0, "id", ctx + CTX_S1);
+        name_len = decode_or_empty(ctx, src, src_len, pool, 0, "name", ctx + CTX_S2);
+        ver_len = decode_or_empty(ctx, src, src_len, pool, 0, "version", ctx + CTX_S3);
+        desc_len = decode_or_empty(ctx, src, src_len, pool, 0, "description", ctx + CTX_S4);
+        chunk_count = field_int(ctx, src, src_len, pool, 0, "chunk_count");
+    }
+    // 其余长度通过状态长度保留（解码后已写入状态）；chunk_count 写入单元。
+    buf::cell_set(out_cell, 0, chunk_count);
+    let _keep = id_len + name_len + ver_len + desc_len;
+    return 0;
+}
+
+fn respond_session_not_found(ctx: Int, upload_id: Int, upload_id_len: Int) -> Unit {
+    msg_reset(ctx);
+    msg_lit(ctx, "not found: upload '");
+    msg_bytes(ctx, upload_id, upload_id_len);
+    msg_lit(ctx, "'");
+    respond_error_msg(ctx, 404, "not_found");
+    return;
+}
+
+fn respond_session_error(ctx: Int, code: Int, upload_id: Int, upload_id_len: Int) -> Unit {
+    if (code == 1) {
+        respond_session_not_found(ctx, upload_id, upload_id_len);
+    } else {
+        respond_error_lit(ctx, 500, "internal_error", "internal error: cannot read upload session");
+    }
+    return;
+}
+
+fn handle_create_upload(ctx: Int, req: Int, req_len: Int, name: Int, name_len: Int, ver: Int, ver_len: Int) -> Int {
+    if (!header_authorized(ctx, req, req_len)) {
+        respond_unauthorized(ctx);
+        return 401;
+    }
+    if (!nval::is_valid_package_name(name, name_len)) {
+        respond_invalid_name(ctx, name, name_len);
+        return 400;
+    }
+    if (!nval::is_valid_version(ver, ver_len)) {
+        respond_invalid_version(ctx, ver, ver_len);
+        return 400;
+    }
+    // version_exists：加载包元数据，存在同名版本则 409。
+    let load_code = load_package(ctx, name, name_len);
+    if (load_code == 0) {
+        let src = buf::state_data(ctx + CTX_FILE);
+        let src_len = buf::state_len(ctx + CTX_FILE);
+        let pool = ctx + CTX_POOL;
+        let versions = njson::get_array_node(src, pool, 0, "versions");
+        if (versions >= 0) {
+            let cnt = njson::child_count(pool, versions);
+            var i = 0;
+            while (i < cnt) {
+                let node = njson::item_at(pool, versions, i);
+                if (node >= 0 && version_matches(ctx, src, src_len, pool, node, ver, ver_len)) {
+                    msg_reset(ctx);
+                    msg_lit(ctx, "version '");
+                    msg_bytes(ctx, ver, ver_len);
+                    msg_lit(ctx, "' of package '");
+                    msg_bytes(ctx, name, name_len);
+                    msg_lit(ctx, "' already exists");
+                    respond_error_msg(ctx, 409, "version_exists");
+                    return 409;
+                }
+                i += 1;
+            }
+        }
+    }
+    let body_cell = ctx + CTX_CELL;
+    if (!extract_body(ctx, req, req_len, body_cell)) {
+        respond_error_lit(ctx, 400, "invalid_payload", "invalid request body: invalid chunked encoding");
+        return 400;
+    }
+    let body_ptr = buf::cell_get(body_cell, 0);
+    let body_len = buf::cell_get(body_cell, 8);
+    if (!parse_json_bytes(ctx, body_ptr, body_len)) {
+        respond_error_lit(ctx, 400, "invalid_json", "request body is not valid JSON");
+        return 400;
+    }
+    let pool = ctx + CTX_POOL;
+    if (njson::kind_of(pool, 0) != njson::JSON_KIND_OBJECT) {
+        respond_error_lit(ctx, 400, "invalid_payload", "request body must be a JSON object");
+        return 400;
+    }
+    let count_node = field_exists(ctx, body_ptr, pool, 0, "chunk_count");
+    if (count_node < 0) {
+        respond_error_lit(ctx, 400, "invalid_payload", "field 'chunk_count' is required");
+        return 400;
+    }
+    let chunk_cell = ctx + CTX_CELL + 16;
+    var chunk_count = 0;
+    if (!njson::int_value(body_ptr, pool, count_node, chunk_cell)) {
+        respond_error_lit(ctx, 400, "invalid_payload", "field 'chunk_count' must be an integer");
+        return 400;
+    }
+    chunk_count = buf::cell_get(chunk_cell, 0);
+    if (chunk_count < 1 || chunk_count > MAX_CHUNK_COUNT) {
+        msg_reset(ctx);
+        msg_lit(ctx, "chunk_count must be in range 1..");
+        msg_u(ctx, MAX_CHUNK_COUNT);
+        respond_error_msg(ctx, 400, "invalid_payload");
+        return 400;
+    }
+    let desc_st = ctx + CTX_S1;
+    buf::state_reset(desc_st);
+    let desc_node = field_exists(ctx, body_ptr, pool, 0, "description");
+    var desc_len = 0;
+    if (desc_node >= 0) {
+        if (njson::kind_of(pool, desc_node) != njson::JSON_KIND_STRING) {
+            respond_error_lit(ctx, 400, "invalid_payload", "field 'description' must be a string");
+            return 400;
+        }
+        buf::state_reserve(desc_st, body_len + 1);
+        desc_len = njson::decode_string(body_ptr, pool, desc_node, buf::state_data(desc_st), buf::state_cap(desc_st), ctx + CTX_TMP);
+        if (desc_len < 0) {
+            desc_len = 0;
+        }
+    }
+    if (desc_len > MAX_DESCRIPTION_LEN) {
+        msg_reset(ctx);
+        msg_lit(ctx, "description must be at most ");
+        msg_u(ctx, MAX_DESCRIPTION_LEN);
+        msg_lit(ctx, " bytes");
+        respond_error_msg(ctx, 400, "invalid_payload");
+        return 400;
+    }
+    // 创建上传会话。
+    let seed = native_net::tick_ms();
+    path_build_uploads_root(ctx);
+    path_ensure_dir(ctx);
+    let id_st = ctx + CTX_S2;
+    var attempt = 1;
+    var found_id = false;
+    while (!found_id && attempt <= 1000) {
+        buf::state_reset(id_st);
+        buf::state_put_lit(id_st, "u");
+        buf::state_put_uint(id_st, seed);
+        buf::state_put_lit(id_st, "-");
+        buf::state_put_uint(id_st, attempt);
+        path_build_session_dir(ctx, buf::state_data(id_st), buf::state_len(id_st));
+        if (!path_exists(ctx)) {
+            found_id = true;
+        } else {
+            attempt += 1;
+        }
+    }
+    if (!found_id) {
+        respond_error_lit(ctx, 500, "internal_error", "internal error: cannot allocate upload id");
+        return 500;
+    }
+    path_build_session_dir(ctx, buf::state_data(id_st), buf::state_len(id_st));
+    path_ensure_dir(ctx);
+    let sess_json = ctx + CTX_S3;
+    buf::state_reset(sess_json);
+    buf::state_put_lit(sess_json, "{\"id\":");
+    buf::state_put_json_string(sess_json, buf::state_data(id_st), buf::state_len(id_st));
+    buf::state_put_lit(sess_json, ",\"name\":");
+    buf::state_put_json_string(sess_json, name, name_len);
+    buf::state_put_lit(sess_json, ",\"version\":");
+    buf::state_put_json_string(sess_json, ver, ver_len);
+    buf::state_put_lit(sess_json, ",\"description\":");
+    buf::state_put_json_string(sess_json, buf::state_data(desc_st), desc_len);
+    buf::state_put_lit(sess_json, ",\"chunk_count\":");
+    buf::state_put_int(sess_json, chunk_count);
+    buf::state_put_lit(sess_json, "}");
+    path_build_session_file(ctx, buf::state_data(id_st), buf::state_len(id_st));
+    if (!path_write_from(ctx, buf::state_data(sess_json), buf::state_len(sess_json))) {
+        respond_error_lit(ctx, 500, "internal_error", "internal error: cannot save upload session");
+        return 500;
+    }
+    let body = ctx + CTX_BODY_OUT;
+    buf::state_reset(body);
+    buf::state_put_lit(body, "{\"upload_id\":");
+    buf::state_put_json_string(body, buf::state_data(id_st), buf::state_len(id_st));
+    buf::state_put_lit(body, ",\"name\":");
+    buf::state_put_json_string(body, name, name_len);
+    buf::state_put_lit(body, ",\"version\":");
+    buf::state_put_json_string(body, ver, ver_len);
+    buf::state_put_lit(body, ",\"chunk_count\":");
+    buf::state_put_int(body, chunk_count);
+    buf::state_put_lit(body, ",\"max_chunk_chars\":");
+    buf::state_put_int(body, MAX_CHUNK_CHARS);
+    buf::state_put_lit(body, "}");
+    respond_json(ctx, 201);
+    return 201;
+}
+
+fn handle_upload_status(ctx: Int, upload_id: Int, upload_id_len: Int) -> Int {
+    if (!nval::is_valid_upload_id(upload_id, upload_id_len)) {
+        respond_invalid_upload_id(ctx, upload_id, upload_id_len);
+        return 400;
+    }
+    let cell = ctx + CTX_CELL;
+    let load_code = load_session(ctx, upload_id, upload_id_len, cell);
+    if (load_code != 0) {
+        respond_session_error(ctx, load_code, upload_id, upload_id_len);
+        if (load_code == 1) {
+            return 404;
+        }
+        return 500;
+    }
+    let chunk_count = buf::cell_get(cell, 0);
+    let sess_id_st = ctx + CTX_S1;
+    var received = 0;
+    var probe_count = chunk_count;
+    if (probe_count > 100000) {
+        probe_count = 100000;
+    }
+    var i = 0;
+    while (i < probe_count) {
+        path_build_chunk_file(ctx, buf::state_data(sess_id_st), buf::state_len(sess_id_st), i);
+        if (path_exists(ctx)) {
+            received += 1;
+        }
+        i += 1;
+    }
+    let body = ctx + CTX_BODY_OUT;
+    buf::state_reset(body);
+    buf::state_put_lit(body, "{\"upload_id\":");
+    buf::state_put_json_string(body, buf::state_data(ctx + CTX_S1), buf::state_len(ctx + CTX_S1));
+    buf::state_put_lit(body, ",\"name\":");
+    buf::state_put_json_string(body, buf::state_data(ctx + CTX_S2), buf::state_len(ctx + CTX_S2));
+    buf::state_put_lit(body, ",\"version\":");
+    buf::state_put_json_string(body, buf::state_data(ctx + CTX_S3), buf::state_len(ctx + CTX_S3));
+    buf::state_put_lit(body, ",\"chunk_count\":");
+    buf::state_put_int(body, chunk_count);
+    buf::state_put_lit(body, ",\"received_chunks\":");
+    buf::state_put_int(body, received);
+    buf::state_put_lit(body, ",\"max_chunk_chars\":");
+    buf::state_put_int(body, MAX_CHUNK_CHARS);
+    buf::state_put_lit(body, "}");
+    respond_json(ctx, 200);
+    return 200;
+}
+
+fn respond_base64_error(ctx: Int, code: Int) -> Unit {
+    if (code == 1) {
+        respond_error_lit(ctx, 400, "invalid_base64", "base64 padding exceeds 2 characters");
+    } else if (code == 2) {
+        respond_error_lit(ctx, 400, "invalid_base64", "base64 data found after padding");
+    } else if (code == 3) {
+        respond_error_lit(ctx, 400, "invalid_base64", "base64 contains an illegal character");
+    } else if (code == 4) {
+        respond_error_lit(ctx, 400, "invalid_base64", "base64 length must be a multiple of 4");
+    } else if (code == 5) {
+        respond_error_lit(ctx, 400, "invalid_base64", "base64 padding without data");
+    } else {
+        respond_error_lit(ctx, 400, "invalid_base64", "base64 has non-canonical padding bits");
+    }
+    return;
+}
+
+fn handle_upload_chunk(ctx: Int, req: Int, req_len: Int, upload_id: Int, upload_id_len: Int, index_text: Int, index_len: Int) -> Int {
+    if (!header_authorized(ctx, req, req_len)) {
+        respond_unauthorized(ctx);
+        return 401;
+    }
+    if (!nval::is_valid_upload_id(upload_id, upload_id_len)) {
+        respond_invalid_upload_id(ctx, upload_id, upload_id_len);
+        return 400;
+    }
+    if (!nval::is_valid_chunk_index(index_text, index_len)) {
+        msg_reset(ctx);
+        msg_lit(ctx, "invalid chunk index: '");
+        msg_bytes(ctx, index_text, index_len);
+        msg_lit(ctx, "'");
+        respond_error_msg(ctx, 400, "invalid_chunk_index");
+        return 400;
+    }
+    var index = 0;
+    buf::cell_set(ctx + CTX_TMP, 0, 0);
+    if (!buf::parse_uint_range(index_text, 0, index_len, ctx + CTX_TMP)) {
+        msg_reset(ctx);
+        msg_lit(ctx, "invalid chunk index: '");
+        msg_bytes(ctx, index_text, index_len);
+        msg_lit(ctx, "'");
+        respond_error_msg(ctx, 400, "invalid_chunk_index");
+        return 400;
+    }
+    index = buf::cell_get(ctx + CTX_TMP, 0);
+    let cell = ctx + CTX_CELL;
+    let load_code = load_session(ctx, upload_id, upload_id_len, cell);
+    if (load_code != 0) {
+        respond_session_error(ctx, load_code, upload_id, upload_id_len);
+        if (load_code == 1) {
+            return 404;
+        }
+        return 500;
+    }
+    let chunk_count = buf::cell_get(cell, 0);
+    if (index < 0 || index >= chunk_count) {
+        msg_reset(ctx);
+        msg_lit(ctx, "chunk index ");
+        msg_u(ctx, index);
+        msg_lit(ctx, " is out of range 0..");
+        msg_u(ctx, chunk_count - 1);
+        respond_error_msg(ctx, 400, "invalid_chunk_index");
+        return 400;
+    }
+    let body_cell = ctx + CTX_CELL + 16;
+    if (!extract_body(ctx, req, req_len, body_cell)) {
+        respond_error_lit(ctx, 400, "invalid_payload", "invalid request body: invalid chunked encoding");
+        return 400;
+    }
+    let body_ptr = buf::cell_get(body_cell, 0);
+    let body_len = buf::cell_get(body_cell, 8);
+    let decoded = ctx + CTX_CHUNK;
+    let b64_code = nval::base64_decode_strict(body_ptr, body_len, decoded);
+    if (b64_code != 0) {
+        respond_base64_error(ctx, b64_code);
+        return 400;
+    }
+    let decoded_len = buf::state_len(decoded);
+    if (decoded_len == 0) {
+        respond_error_lit(ctx, 400, "invalid_payload", "chunk payload is empty");
+        return 400;
+    }
+    if (decoded_len > MAX_CHUNK_BYTES) {
+        msg_reset(ctx);
+        msg_lit(ctx, "chunk payload exceeds ");
+        msg_u(ctx, MAX_CHUNK_BYTES);
+        msg_lit(ctx, " decoded bytes");
+        respond_error_msg(ctx, 413, "payload_too_large");
+        return 413;
+    }
+    path_build_chunk_file(ctx, upload_id, upload_id_len, index);
+    if (!path_write_from(ctx, buf::state_data(decoded), decoded_len)) {
+        respond_error_lit(ctx, 500, "internal_error", "internal error: cannot write chunk");
+        return 500;
+    }
+    let body = ctx + CTX_BODY_OUT;
+    buf::state_reset(body);
+    buf::state_put_lit(body, "{\"upload_id\":");
+    buf::state_put_json_string(body, upload_id, upload_id_len);
+    buf::state_put_lit(body, ",\"index\":");
+    buf::state_put_int(body, index);
+    buf::state_put_lit(body, ",\"size\":");
+    buf::state_put_int(body, decoded_len);
+    buf::state_put_lit(body, "}");
+    respond_json(ctx, 200);
+    return 200;
+}
+
+fn handle_abort_upload(ctx: Int, req: Int, req_len: Int, upload_id: Int, upload_id_len: Int) -> Int {
+    if (!header_authorized(ctx, req, req_len)) {
+        respond_unauthorized(ctx);
+        return 401;
+    }
+    if (!nval::is_valid_upload_id(upload_id, upload_id_len)) {
+        respond_invalid_upload_id(ctx, upload_id, upload_id_len);
+        return 400;
+    }
+    let cell = ctx + CTX_CELL;
+    let load_code = load_session(ctx, upload_id, upload_id_len, cell);
+    if (load_code != 0) {
+        respond_session_error(ctx, load_code, upload_id, upload_id_len);
+        if (load_code == 1) {
+            return 404;
+        }
+        return 500;
+    }
+    let chunk_count = buf::cell_get(cell, 0);
+    cleanup_session(ctx, upload_id, upload_id_len, chunk_count);
+    let body = ctx + CTX_BODY_OUT;
+    buf::state_reset(body);
+    buf::state_put_lit(body, "{\"upload_id\":");
+    buf::state_put_json_string(body, upload_id, upload_id_len);
+    buf::state_put_lit(body, ",\"aborted\":true}");
+    respond_json(ctx, 200);
+    return 200;
+}
+
+fn cleanup_session(ctx: Int, upload_id: Int, upload_id_len: Int, chunk_count: Int) -> Unit {
+    var probe = chunk_count;
+    if (probe > 100000) {
+        probe = 100000;
+    }
+    var i = 0;
+    while (i < probe) {
+        path_build_chunk_file(ctx, upload_id, upload_id_len, i);
+        if (path_exists(ctx)) {
+            path_rm_file(ctx);
+        }
+        i += 1;
+    }
+    path_build_session_file(ctx, upload_id, upload_id_len);
+    if (path_exists(ctx)) {
+        path_rm_file(ctx);
+    }
+    path_build_session_dir(ctx, upload_id, upload_id_len);
+    if (path_is_dir(ctx)) {
+        path_rm_dir(ctx);
+    }
+    return;
+}
+
+/// 解析 tlb.json 内容（位于 `json_st`）并提取元数据到指定暂存槽：
+/// S7=alias,S8=target,S9=entry；abiVersion 与 files_count 写入 out_cell（+0 abi，+8 files）。
+/// 失败返回 false，并把错误消息写入 ctx+CTX_MSG（不含 invalid_tlb 包装）。
+fn inspect_tlb_json(ctx: Int, json_st: Int, out_cell: Int) -> Bool {
+    let src = buf::state_data(json_st);
+    let src_len = buf::state_len(json_st);
+    if (!parse_json_state(ctx, json_st)) {
+        msg_reset(ctx);
+        msg_lit(ctx, "tlb.json is not valid JSON");
+        return false;
+    }
+    let pool = ctx + CTX_POOL;
+    if (njson::kind_of(pool, 0) != njson::JSON_KIND_OBJECT) {
+        msg_reset(ctx);
+        msg_lit(ctx, "tlb.json root must be an object");
+        return false;
+    }
+    let scratch = ctx + CTX_JSCRATCH;
+    buf::state_reset(scratch);
+    buf::state_reserve(scratch, src_len + 1);
+    let schema_len = njson::get_string_field(src, pool, 0, "schema", buf::state_data(scratch), buf::state_cap(scratch), ctx + CTX_TMP);
+    if (schema_len < 0 || !buf::range_eq_lit(buf::state_data(scratch), 0, schema_len, "tess-tlb/1")) {
+        msg_reset(ctx);
+        msg_lit(ctx, "unsupported or missing tlb.json 'schema'");
+        return false;
+    }
+    let alias_len = decode_or_empty(ctx, src, src_len, pool, 0, "alias", ctx + CTX_S7);
+    if (alias_len == 0) {
+        msg_reset(ctx);
+        msg_lit(ctx, "tlb.json missing 'alias'");
+        return false;
+    }
+    let target_len = decode_or_empty(ctx, src, src_len, pool, 0, "target", ctx + CTX_S8);
+    if (target_len == 0) {
+        msg_reset(ctx);
+        msg_lit(ctx, "tlb.json missing 'target'");
+        return false;
+    }
+    let entry_len = decode_or_empty(ctx, src, src_len, pool, 0, "entry", ctx + CTX_S9);
+    if (entry_len == 0) {
+        msg_reset(ctx);
+        msg_lit(ctx, "tlb.json missing 'entry'");
+        return false;
+    }
+    let abi_cell = ctx + CTX_TMP;
+    buf::cell_set(abi_cell, 0, 0);
+    if (!njson::get_int_field(src, pool, 0, "abiVersion", abi_cell)) {
+        msg_reset(ctx);
+        msg_lit(ctx, "tlb.json missing integer 'abiVersion'");
+        return false;
+    }
+    let abi = buf::cell_get(abi_cell, 0);
+    let files_count = njson::get_array_len(src, pool, 0, "files");
+    if (files_count < 0) {
+        msg_reset(ctx);
+        msg_lit(ctx, "tlb.json missing array 'files'");
+        return false;
+    }
+    if (files_count == 0) {
+        msg_reset(ctx);
+        msg_lit(ctx, "tlb.json 'files' must not be empty");
+        return false;
+    }
+    buf::cell_set(out_cell, 0, abi);
+    buf::cell_set(out_cell, 8, files_count);
+    return true;
+}
+
+fn handle_complete_upload(ctx: Int, req: Int, req_len: Int, upload_id: Int, upload_id_len: Int) -> Int {
+    if (!header_authorized(ctx, req, req_len)) {
+        respond_unauthorized(ctx);
+        return 401;
+    }
+    if (!nval::is_valid_upload_id(upload_id, upload_id_len)) {
+        respond_invalid_upload_id(ctx, upload_id, upload_id_len);
+        return 400;
+    }
+    let cell = ctx + CTX_CELL;
+    let load_code = load_session(ctx, upload_id, upload_id_len, cell);
+    if (load_code != 0) {
+        respond_session_error(ctx, load_code, upload_id, upload_id_len);
+        if (load_code == 1) {
+            return 404;
+        }
+        return 500;
+    }
+    let chunk_count = buf::cell_get(cell, 0);
+    // 会话字段槽：S1=id, S2=name, S3=version, S4=description。
+    let sess_id = ctx + CTX_S1;
+    let sess_name = ctx + CTX_S2;
+    let sess_ver = ctx + CTX_S3;
+    let sess_desc = ctx + CTX_S4;
+    if (!nval::is_valid_package_name(buf::state_data(sess_name), buf::state_len(sess_name))) {
+        respond_invalid_name(ctx, buf::state_data(sess_name), buf::state_len(sess_name));
+        return 400;
+    }
+    if (!nval::is_valid_version(buf::state_data(sess_ver), buf::state_len(sess_ver))) {
+        respond_invalid_version(ctx, buf::state_data(sess_ver), buf::state_len(sess_ver));
+        return 400;
+    }
+    let exist_code = load_package(ctx, buf::state_data(sess_name), buf::state_len(sess_name));
+    if (exist_code == 0) {
+        let psrc = buf::state_data(ctx + CTX_FILE);
+        let psrc_len = buf::state_len(ctx + CTX_FILE);
+        let ppool = ctx + CTX_POOL;
+        let versions = njson::get_array_node(psrc, ppool, 0, "versions");
+        if (versions >= 0) {
+            let cnt = njson::child_count(ppool, versions);
+            var i = 0;
+            while (i < cnt) {
+                let node = njson::item_at(ppool, versions, i);
+                if (node >= 0 && version_matches(ctx, psrc, psrc_len, ppool, node, buf::state_data(sess_ver), buf::state_len(sess_ver))) {
+                    msg_reset(ctx);
+                    msg_lit(ctx, "version '");
+                    msg_bytes(ctx, buf::state_data(sess_ver), buf::state_len(sess_ver));
+                    msg_lit(ctx, "' of package '");
+                    msg_bytes(ctx, buf::state_data(sess_name), buf::state_len(sess_name));
+                    msg_lit(ctx, "' already exists");
+                    respond_error_msg(ctx, 409, "version_exists");
+                    return 409;
+                }
+                i += 1;
+            }
+        }
+    }
+    // 按序合并分片到 CTX_CHUNK（路径使用 session.id）。
+    let assembled = ctx + CTX_CHUNK;
+    buf::state_reset(assembled);
+    let part_st = ctx + CTX_S5;
+    var c_i = 0;
+    while (c_i < chunk_count) {
+        path_build_chunk_file(ctx, buf::state_data(sess_id), buf::state_len(sess_id), c_i);
+        if (!path_exists(ctx)) {
+            msg_reset(ctx);
+            msg_lit(ctx, "upload is incomplete: missing chunk ");
+            msg_u(ctx, c_i);
+            respond_error_msg(ctx, 400, "incomplete_upload");
+            return 400;
+        }
+        if (!path_read_into(ctx, part_st)) {
+            respond_error_lit(ctx, 500, "internal_error", "internal error: cannot read chunk");
+            return 500;
+        }
+        buf::state_put_bytes(assembled, buf::state_data(part_st), buf::state_len(part_st));
+        c_i += 1;
+    }
+    let total_len = buf::state_len(assembled);
+    if (total_len == 0) {
+        cleanup_session(ctx, upload_id, upload_id_len, chunk_count);
+        respond_error_lit(ctx, 400, "invalid_payload", "uploaded payload is empty");
+        return 400;
+    }
+    if (total_len > MAX_TLB_BYTES) {
+        cleanup_session(ctx, upload_id, upload_id_len, chunk_count);
+        msg_reset(ctx);
+        msg_lit(ctx, "tlb payload exceeds ");
+        msg_u(ctx, MAX_TLB_BYTES);
+        msg_lit(ctx, " bytes");
+        respond_error_msg(ctx, 413, "payload_too_large");
+        return 413;
+    }
+    let crc_val = nval::crc32_bytes(buf::state_data(assembled), total_len, buf::cell_get(ctx, CTX_CRC_TABLE));
+    // ZIP 校验：定位 tlb.json / plugin.mb，读取 tlb.json 并解析元数据。
+    let zerr = ctx + CTX_ZERR;
+    let entry_cell = ctx + CTX_CELL2;
+    let has_json = nzip::locate(buf::state_data(assembled), total_len, "tlb.json", entry_cell, zerr);
+    if (!has_json) {
+        cleanup_session(ctx, upload_id, upload_id_len, chunk_count);
+        msg_reset(ctx);
+        msg_lit(ctx, "not a valid zip archive: ");
+        msg_bytes(ctx, buf::state_data(zerr), buf::state_len(zerr));
+        respond_error_msg(ctx, 400, "invalid_tlb");
+        return 400;
+    }
+    if (buf::cell_get(entry_cell, 0) == 0) {
+        cleanup_session(ctx, upload_id, upload_id_len, chunk_count);
+        respond_error_lit(ctx, 400, "invalid_tlb", "missing tlb.json entry");
+        return 400;
+    }
+    let entry_mb = ctx + CTX_CELL3;
+    let has_mb = nzip::locate(buf::state_data(assembled), total_len, "plugin.mb", entry_mb, zerr);
+    if (!has_mb) {
+        cleanup_session(ctx, upload_id, upload_id_len, chunk_count);
+        msg_reset(ctx);
+        msg_lit(ctx, "not a valid zip archive: ");
+        msg_bytes(ctx, buf::state_data(zerr), buf::state_len(zerr));
+        respond_error_msg(ctx, 400, "invalid_tlb");
+        return 400;
+    }
+    if (buf::cell_get(entry_mb, 0) == 0) {
+        cleanup_session(ctx, upload_id, upload_id_len, chunk_count);
+        respond_error_lit(ctx, 400, "invalid_tlb", "missing plugin.mb entry");
+        return 400;
+    }
+    let tlb_json_st = ctx + CTX_S11;
+    let read_ok = nzip::read_entry(buf::state_data(assembled), total_len, entry_cell, "tlb.json", tlb_json_st, buf::cell_get(ctx, CTX_ZIP_WORK), buf::cell_get(ctx, CTX_CRC_TABLE), zerr);
+    if (!read_ok) {
+        cleanup_session(ctx, upload_id, upload_id_len, chunk_count);
+        msg_reset(ctx);
+        msg_lit(ctx, "cannot read tlb.json: ");
+        msg_bytes(ctx, buf::state_data(zerr), buf::state_len(zerr));
+        respond_error_msg(ctx, 400, "invalid_tlb");
+        return 400;
+    }
+    let info_cell = ctx + CTX_CELL + 32;
+    buf::cell_set(info_cell, 0, 0);
+    buf::cell_set(info_cell, 8, 0);
+    if (!inspect_tlb_json(ctx, tlb_json_st, info_cell)) {
+        cleanup_session(ctx, upload_id, upload_id_len, chunk_count);
+        // 错误文本已在 CTX_MSG 中构造。
+        respond_error_msg(ctx, 400, "invalid_tlb");
+        return 400;
+    }
+    let abi_version = buf::cell_get(info_cell, 0);
+    let files_count = buf::cell_get(info_cell, 8);
+    // 文件名 name.version.tlb 写入 S10；记录整数值写入 CTX_CELL。
+    let fname_st = ctx + CTX_S10;
+    buf::state_reset(fname_st);
+    buf::state_put_bytes(fname_st, buf::state_data(sess_name), buf::state_len(sess_name));
+    buf::state_put_lit(fname_st, ".");
+    buf::state_put_bytes(fname_st, buf::state_data(sess_ver), buf::state_len(sess_ver));
+    buf::state_put_lit(fname_st, ".tlb");
+    buf::state_set_len(fname_st, buf::state_len(fname_st));
+    buf::cell_set(ctx + CTX_CELL, 0, abi_version);
+    buf::cell_set(ctx + CTX_CELL, 8, total_len);
+    buf::cell_set(ctx + CTX_CELL, 16, crc_val);
+    buf::cell_set(ctx + CTX_CELL, 24, files_count);
+    // 创建版本目录并写入 .tlb。
+    path_build_version_dir(ctx, buf::state_data(sess_name), buf::state_len(sess_name), buf::state_data(sess_ver), buf::state_len(sess_ver));
+    if (!path_ensure_dir(ctx)) {
+        cleanup_session(ctx, upload_id, upload_id_len, chunk_count);
+        respond_error_lit(ctx, 500, "internal_error", "internal error: cannot create version directory");
+        return 500;
+    }
+    path_build_version_file(ctx, buf::state_data(sess_name), buf::state_len(sess_name), buf::state_data(sess_ver), buf::state_len(sess_ver), buf::state_data(fname_st), buf::state_len(fname_st));
+    if (!path_write_from(ctx, buf::state_data(assembled), total_len)) {
+        cleanup_session(ctx, upload_id, upload_id_len, chunk_count);
+        respond_error_lit(ctx, 500, "internal_error", "internal error: cannot write package file");
+        return 500;
+    }
+    // 更新 package.json。
+    var has_existing = false;
+    path_build_package_file(ctx, buf::state_data(sess_name), buf::state_len(sess_name));
+    if (path_exists(ctx)) {
+        has_existing = true;
+    }
+    if (has_existing) {
+        let ecode = load_package(ctx, buf::state_data(sess_name), buf::state_len(sess_name));
+        if (ecode != 0) {
+            cleanup_session(ctx, upload_id, upload_id_len, chunk_count);
+            respond_package_load_error(ctx, ecode, buf::state_data(sess_name), buf::state_len(sess_name));
+            if (ecode == 1) {
+                return 404;
+            }
+            return 500;
+        }
+        let psrc = buf::state_data(ctx + CTX_FILE);
+        let psrc_len = buf::state_len(ctx + CTX_FILE);
+        let ppool = ctx + CTX_POOL;
+        let old_name_st = ctx + CTX_S5;
+        let old_desc_st = ctx + CTX_S6;
+        let pkg_name_len = decode_or_empty(ctx, psrc, psrc_len, ppool, 0, "name", old_name_st);
+        let pkg_name_ptr = buf::state_data(old_name_st);
+        var desc_ptr = 0;
+        var desc_len = 0;
+        if (buf::state_len(sess_desc) > 0) {
+            desc_ptr = buf::state_data(sess_desc);
+            desc_len = buf::state_len(sess_desc);
+        } else {
+            desc_len = decode_or_empty(ctx, psrc, psrc_len, ppool, 0, "description", old_desc_st);
+            desc_ptr = buf::state_data(old_desc_st);
+        }
+        let versions = njson::get_array_node(psrc, ppool, 0, "versions");
+        let body = ctx + CTX_S11;
+        buf::state_reset(body);
+        buf::state_put_lit(body, "{\"name\":");
+        buf::state_put_json_string(body, pkg_name_ptr, pkg_name_len);
+        buf::state_put_lit(body, ",\"description\":");
+        buf::state_put_json_string(body, desc_ptr, desc_len);
+        buf::state_put_lit(body, ",\"versions\":[");
+        var emitted = 0;
+        if (versions >= 0) {
+            let cnt = njson::child_count(ppool, versions);
+            var i = 0;
+            while (i < cnt) {
+                let node = njson::item_at(ppool, versions, i);
+                let vlen = decode_or_empty(ctx, psrc, psrc_len, ppool, node, "version", ctx + CTX_JSCRATCH);
+                let same = vlen == buf::state_len(sess_ver) && buf::bytes_equal(buf::state_data(ctx + CTX_JSCRATCH), buf::state_data(sess_ver), vlen);
+                if (!same) {
+                    if (emitted > 0) {
+                        buf::state_put_u8(body, 44);
+                    }
+                    emit_version_fields(ctx, body, psrc, psrc_len, ppool, node, false, false);
+                    emitted += 1;
+                }
+                i += 1;
+            }
+        }
+        if (emitted > 0) {
+            buf::state_put_u8(body, 44);
+        }
+        emit_rec_from_slots(ctx, body, CTX_S2, CTX_S3, false, false);
+        buf::state_put_lit(body, "]}");
+        path_build_package_file(ctx, buf::state_data(sess_name), buf::state_len(sess_name));
+        if (!path_write_from(ctx, buf::state_data(body), buf::state_len(body))) {
+            cleanup_session(ctx, upload_id, upload_id_len, chunk_count);
+            respond_error_lit(ctx, 500, "internal_error", "internal error: cannot save package metadata");
+            return 500;
+        }
+    } else {
+        let body = ctx + CTX_S11;
+        buf::state_reset(body);
+        buf::state_put_lit(body, "{\"name\":");
+        buf::state_put_json_string(body, buf::state_data(sess_name), buf::state_len(sess_name));
+        buf::state_put_lit(body, ",\"description\":");
+        buf::state_put_json_string(body, buf::state_data(sess_desc), buf::state_len(sess_desc));
+        buf::state_put_lit(body, ",\"versions\":[");
+        emit_rec_from_slots(ctx, body, CTX_S2, CTX_S3, false, false);
+        buf::state_put_lit(body, "]}");
+        path_build_package_file(ctx, buf::state_data(sess_name), buf::state_len(sess_name));
+        path_build_package_dir(ctx, buf::state_data(sess_name), buf::state_len(sess_name));
+        if (!path_ensure_dir(ctx)) {
+            cleanup_session(ctx, upload_id, upload_id_len, chunk_count);
+            respond_error_lit(ctx, 500, "internal_error", "internal error: cannot create package directory");
+            return 500;
+        }
+        path_build_package_file(ctx, buf::state_data(sess_name), buf::state_len(sess_name));
+        if (!path_write_from(ctx, buf::state_data(body), buf::state_len(body))) {
+            cleanup_session(ctx, upload_id, upload_id_len, chunk_count);
+            respond_error_lit(ctx, 500, "internal_error", "internal error: cannot save package metadata");
+            return 500;
+        }
+    }
+    // 更新索引（不存在则加入并排序写回）。
+    let names_st = ctx + CTX_NAMES;
+    let names_idx = ctx + CTX_NAMES_IDX;
+    if (!build_index_names(ctx, names_st, names_idx)) {
+        cleanup_session(ctx, upload_id, upload_id_len, chunk_count);
+        respond_error_lit(ctx, 500, "internal_error", "internal error: corrupted package index");
+        return 500;
+    }
+    var found_name = false;
+    let ncount = buf::state_len(names_idx) / 16;
+    var n_i = 0;
+    while (n_i < ncount) {
+        let off = buf::state_cell_get(names_idx, n_i * 16);
+        let nlen = buf::state_cell_get(names_idx, n_i * 16 + 8);
+        if (nlen == buf::state_len(sess_name) && buf::bytes_equal(buf::state_data(names_st) + off, buf::state_data(sess_name), nlen)) {
+            found_name = true;
+        }
+        n_i += 1;
+    }
+    if (!found_name) {
+        let off = buf::state_len(names_st);
+        buf::state_put_bytes(names_st, buf::state_data(sess_name), buf::state_len(sess_name));
+        let pair_off = buf::state_len(names_idx);
+        buf::state_reserve(names_idx, 16);
+        buf::state_cell_set(names_idx, pair_off, off);
+        buf::state_cell_set(names_idx, pair_off + 8, buf::state_len(sess_name));
+        buf::state_set_len(names_idx, pair_off + 16);
+        if (!save_index_from_list(ctx, names_st, names_idx)) {
+            cleanup_session(ctx, upload_id, upload_id_len, chunk_count);
+            respond_error_lit(ctx, 500, "internal_error", "internal error: cannot save package index");
+            return 500;
+        }
+    }
+    cleanup_session(ctx, upload_id, upload_id_len, chunk_count);
+    let body = ctx + CTX_BODY_OUT;
+    buf::state_reset(body);
+    emit_rec_from_slots(ctx, body, CTX_S2, CTX_S3, true, true);
+    respond_json(ctx, 201);
+    return 201;
+}
+
+// ---- 请求入口 ----
+
+/// 处理一条完整 HTTP 请求：返回响应状态码（响应字节位于 ctx 的 CTX_OUT 状态）。
+pub fn handle(ctx: Int, req: Int, req_len: Int, info: Int) -> Int {
+    // 解析请求行：method 为第 0 个 token，target 为第 1 个 token。
+    var lf = 0;
+    while (lf < req_len && buf::byte_at(req, lf) != 10) {
+        lf += 1;
+    }
+    var s = 0;
+    var e = lf;
+    while (s < e && is_ws(buf::byte_at(req, s))) {
+        s += 1;
+    }
+    while (e > s && is_ws(buf::byte_at(req, e - 1))) {
+        e -= 1;
+    }
+    var m_start = 0;
+    var m_len = 0;
+    var t_start = 0;
+    var t_len = 0;
+    var token = 0;
+    var start = s;
+    var i = s;
+    while (i <= e) {
+        let sep = i == e || buf::byte_at(req, i) == 32;
+        if (sep) {
+            if (token == 0) {
+                if (i > start) {
+                    m_start = start;
+                    m_len = i - start;
+                }
+            } else if (token == 1) {
+                if (i > start) {
+                    t_start = start;
+                    t_len = i - start;
+                }
+            }
+            token += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    // 查询串 / 路径范围（path 截断到 '?'；target 以 '?' 开头时 path 为 "/"）。
+    var path_ptr = req + t_start;
+    var path_len = 0;
+    var path_is_slash = false;
+    var qs = 0;
+    var qe = 0;
+    if (t_len > 0) {
+        var q = t_start;
+        while (q < t_start + t_len && buf::byte_at(req, q) != 63) {
+            q += 1;
+        }
+        if (q < t_start + t_len) {
+            if (q == t_start) {
+                path_is_slash = true;
+                path_len = 1;
+            } else {
+                path_len = q - t_start;
+            }
+            qs = q + 1;
+            qe = t_start + t_len;
+        } else {
+            path_len = t_len;
+        }
+    }
+    if (info != 0) {
+        buf::cell_set(info, 0, m_start);
+        buf::cell_set(info, 8, m_len);
+        if (path_is_slash) {
+            buf::cell_set(info, 16, t_start);
+            buf::cell_set(info, 24, t_len);
+        } else {
+            buf::cell_set(info, 16, t_start);
+            buf::cell_set(info, 24, path_len);
+        }
+    }
+    if (m_len == 0) {
+        respond_error_lit(ctx, 400, "invalid_request", "malformed HTTP request");
+        return 400;
+    }
+    let route = classify(ctx, path_ptr, path_len, path_is_slash, req, m_start, m_len);
+    if (route == ROUTE_INVALID_PATH) {
+        msg_reset(ctx);
+        msg_lit(ctx, "invalid request path: '");
+        msg_path_raw(ctx, req, path_ptr, path_len, path_is_slash);
+        msg_lit(ctx, "'");
+        respond_error_msg(ctx, 400, "invalid_path");
+        return 400;
+    }
+    if (route == ROUTE_NOT_FOUND) {
+        msg_reset(ctx);
+        msg_lit(ctx, "no such endpoint: ");
+        msg_bytes(ctx, req + m_start, m_len);
+        msg_lit(ctx, " ");
+        msg_path_raw(ctx, req, path_ptr, path_len, path_is_slash);
+        respond_error_msg(ctx, 404, "not_found");
+        return 404;
+    }
+    if (route == ROUTE_METHOD_NOT_ALLOWED) {
+        let allow = allow_value(ctx, route);
+        msg_reset(ctx);
+        msg_lit(ctx, "method ");
+        msg_bytes(ctx, req + m_start, m_len);
+        msg_lit(ctx, " is not allowed for ");
+        msg_path_raw(ctx, req, path_ptr, path_len, path_is_slash);
+        let body = ctx + CTX_BODY_OUT;
+        buf::state_reset(body);
+        buf::state_put_lit(body, "{\"error\":{\"code\":");
+        buf::state_put_json_string_lit(body, "method_not_allowed");
+        buf::state_put_lit(body, ",\"message\":");
+        buf::state_put_json_string(body, buf::state_data(ctx + CTX_MSG), buf::state_len(ctx + CTX_MSG));
+        buf::state_put_lit(body, "}}");
+        out_reset_head(ctx, 405, "application/json; charset=utf-8");
+        out_header_lit(ctx, "Allow", allow);
+        out_finish(ctx, buf::state_data(body), buf::state_len(body));
+        return 405;
+    }
+    if (route == ROUTE_HEALTH) {
+        return handle_health(ctx);
+    }
+    if (route == ROUTE_LIST) {
+        return handle_list_packages(ctx, req, qs, qe);
+    }
+    if (route == ROUTE_DETAIL) {
+        return handle_package_detail(ctx, seg_ptr(ctx, 3), seg_len(ctx, 3));
+    }
+    if (route == ROUTE_VERSION_META) {
+        return handle_version_meta(ctx, seg_ptr(ctx, 3), seg_len(ctx, 3), seg_ptr(ctx, 5), seg_len(ctx, 5));
+    }
+    if (route == ROUTE_DOWNLOAD) {
+        return handle_download(ctx, req, qs, qe, seg_ptr(ctx, 3), seg_len(ctx, 3), seg_ptr(ctx, 5), seg_len(ctx, 5));
+    }
+    if (route == ROUTE_DELETE) {
+        return handle_delete_version(ctx, req, req_len, seg_ptr(ctx, 3), seg_len(ctx, 3), seg_ptr(ctx, 5), seg_len(ctx, 5));
+    }
+    if (route == ROUTE_CREATE_UPLOAD) {
+        return handle_create_upload(ctx, req, req_len, seg_ptr(ctx, 3), seg_len(ctx, 3), seg_ptr(ctx, 5), seg_len(ctx, 5));
+    }
+    if (route == ROUTE_UPLOAD_STATUS) {
+        return handle_upload_status(ctx, seg_ptr(ctx, 3), seg_len(ctx, 3));
+    }
+    if (route == ROUTE_UPLOAD_CHUNK) {
+        return handle_upload_chunk(ctx, req, req_len, seg_ptr(ctx, 3), seg_len(ctx, 3), seg_ptr(ctx, 5), seg_len(ctx, 5));
+    }
+    if (route == ROUTE_COMPLETE) {
+        return handle_complete_upload(ctx, req, req_len, seg_ptr(ctx, 3), seg_len(ctx, 3));
+    }
+    if (route == ROUTE_ABORT) {
+        return handle_abort_upload(ctx, req, req_len, seg_ptr(ctx, 3), seg_len(ctx, 3));
+    }
+    respond_error_lit(ctx, 500, "internal_error", "internal error: unhandled route");
+    return 500;
+}
+
+/// 响应数据指针（CTX_OUT 状态内容）。
+pub fn response_data(ctx: Int) -> Int {
+    return buf::state_data(ctx + CTX_OUT);
+}
+
+/// 响应数据长度。
+pub fn response_len(ctx: Int) -> Int {
+    return buf::state_len(ctx + CTX_OUT);
+}
+
+/// 构造简单 JSON 错误响应（供传输层在请求超限/连接提前关闭时使用）。
+pub fn respond_simple_error(ctx: Int, status: Int, code: String, message: String) -> Int {
+    respond_error_lit(ctx, status, code, message);
+    return status;
+}

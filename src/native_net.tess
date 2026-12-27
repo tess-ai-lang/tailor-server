@@ -20,6 +20,7 @@ extern fn GetProcessHeap() -> Int;
 extern fn HeapAlloc(heap: Int, flags: Int, bytes: Int) -> Int;
 extern fn HeapFree(heap: Int, flags: Int, memory: Int) -> Int;
 extern fn Sleep(ms: Int) -> Unit;
+extern fn GetTickCount64() -> Int;
 
 const AF_INET: Int = 2;
 const SOCK_STREAM: Int = 1;
@@ -353,4 +354,13 @@ pub fn sleep_ms(ms: Int) -> Unit {
         Sleep(ms);
     };
     return;
+}
+
+/// 系统启动以来的单调毫秒数（与 tess_thread::thread_tick_ms 在 Windows 上同为 GetTickCount64）。
+pub fn tick_ms() -> Int {
+    var ticks = 0;
+    unsafe {
+        ticks = GetTickCount64();
+    };
+    return ticks;
 }

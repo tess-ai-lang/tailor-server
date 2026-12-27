@@ -19,7 +19,7 @@ Tess 语言工程，宿主平台 Windows x86-64（`tessc 0.6.20.0`，手册 v0.6
 
 - **仅 HTTP/1.1 明文**：`tess_http` 不支持 TLS；生产环境请置于反向代理（HTTPS）之后。服务为单线程同步模型，逐请求串行处理。
 - **请求体大小限制（重要）**：本服务经 `tess_http` 0.1.4 的零 String 原生缓冲导出 `server_read_request_into` 读取请求（宿主原生缓冲上限 64 KiB，启动时分配一次并在请求间复用；请求行直接由 `load_u8` 从原生缓冲解析，仅需要 query/headers/body 的路由才解码整条请求文本；超过上限返回 400 `invalid_request`）。因此**发布必须走分片上传**：每片请求体为 Base64 文本，最多 `16384` 个字符（解码后最多 `12288` 字节）；单个包（合并后）上限 16 MiB，分片数上限 4096。
-- **请求处理内存优化**：`serve` 使用宿主原生传输层（`native_net.tess` 直接调用 Winsock/kernel32，启动时一次性分配并复用 64 KiB 请求缓冲 / 128 KiB 响应缓冲 / 8 KiB 发送缓冲，零插件调用）；`native_http.tess` 在原生缓冲上完成请求帧扫描与路由判定，`/` 及所有 NotFound 路径由宿主原生构造 404 响应（零 Tess 堆分配、零插件桥接 Result，持续访问 `GET /` 每请求内存增量为 0 B）；其余已知路由仍交给既有 API 管线（`api::handle_request_from_buffer`，按需解码请求部件，响应由宿主 `response_text` 拼好整包后经原生套接字写出）。兼容包装 `read_request_text`/`write_response` 仍走 `tess_http` 供冒烟测试使用。详见 `output/memory/memory-leak-report-root-path-0.1.4-root-cause.md`。
+- **请求处理内存优化**：`serve` 的全部 HTTP 端点（`/health`、`/api/v1/...` 以及 404/405/400 错误）均由宿主原生层处理，热路径零插件导出调用、零 Tess 堆对象：`native_net.tess` 直接调用 Winsock/kernel32，`native_fs.tess` 调用宽字符文件 API，`native_buf.tess`/`native_validate.tess`/`native_json.tess`/`native_zip.tess` 提供缓冲、校验、JSON 与 ZIP/DEFLATE 能力，`native_api.tess` 实现全部业务端点；请求/响应/文件/JSON/ZIP 缓冲在上下文 `ctx` 中常驻复用。实测各接口预热后每请求内存增量为 0 B。旧插件管线（`api.tess`/`store.tess`/`uploads.tess`/`tlbcheck.tess`）保留供兼容与测试，服务循环不再使用；兼容包装 `read_request_text` 仍走 `tess_http` 供冒烟测试读取请求。详见 `output/memory/memory-leak-report-root-path-0.1.4-root-cause.md` 与 `output/memory/memory-leak-report-all-endpoints.md`。
 - **下载原始字节**：服务端响应可逐字节写出原始 `.tlb`（已实测通过）；但 `tess_http` 客户端读取响应时同样按 UTF-8 解码，且 `tess_json` 解析大 JSON 文档为二次复杂度，**Tess 客户端请使用 `?encoding=base64&limit=12288` 分页下载**（每页 Base64 ≤ 16384 字符）。原始下载响应在服务端由宿主拼接完整响应文本（头部 + 正文），属于 O(n) 开销，适用于 curl/Python 等通用客户端；`encoding=base64` 不分页的整包响应适合小包或非 Tess 客户端。
 - **Base64 下载响应的构造**：受 Tess 字符串拼接 O(n²) 限制，服务端先线性编码为字节数组，再经 `data_dir/tmp/encode.tmp` 临时文件转为字符串（用完即删）。单线程模型下临时文件不冲突；请勿并发运行多个同 `data_dir` 的服务实例。
 - **临时数据**：上传会话存放在 `data_dir/tmp/uploads/`；正常完成或被 `DELETE` 中止时会清理。若客户端中途放弃，需要手动清理 `data_dir/tmp/` 下残留会话。
@@ -50,18 +50,24 @@ src/
   uploads.tess                上传会话层：会话创建/读取、分片落盘、合并与清理
   reqline.tess                传输辅助：原生缓冲 UTF-8 解码（16 码点批量 format）与请求行解析（热路径 parse_native_request_line 直读原生缓冲；兼容路径 request_line_into）
   api.tess                    API 层：路由分发（按路由懒解析请求部件、借用单出口）、鉴权、JSON 解析/构造、查询/下载/删除/上传端点处理
-  native_net.tess             原生传输：Winsock/kernel32 extern、监听/接受/收发/关闭、原生堆缓冲（Int 接口，零插件调用、零 Tess 堆分配）
-  native_http.tess            原生 HTTP 帧扫描（header_end / Content-Length / chunked 完成判定）与 NotFound 零分配 404 响应构造（启动时初始化字面量表）
-  server.tess                 传输层：serve 走 native_net 循环与 native_http NotFound 快路径（/ 每请求 0 B 增长），其余路由回退 API 管线并原生发送；兼容包装 read_request_text/write_response 保留给冒烟测试
+  native_net.tess             原生传输：Winsock/kernel32 extern、监听/接受/收发/关闭、原生堆缓冲、单调 tick（Int 接口，零插件调用、零 Tess 堆分配）
+  native_http.tess            原生 HTTP 帧扫描（header_end / Content-Length / chunked 完成判定）与路由字面量表
+  native_buf.tess             原生基础：可增长状态缓冲、字节比较/搜索、JSON 字符串转义、整数解析/格式化、状态内 Int 单元
+  native_fs.tess              原生文件系统：kernel32 宽字符文件 API 封装（读写/存在/目录/删除/逐级建目录）与 UTF-8→UTF-16LE 路径转换
+  native_validate.tess        原生校验：包名/SemVer 校验与比较、Base64 编解码、百分号/查询串解码、CRC-32
+  native_json.tess            原生 JSON 节点池解析与只读访问（键查找、数组遍历、字符串反转义、整数读取）
+  native_zip.tess             原生 ZIP 中央目录定位与条目读取（STORED / DEFLATE 固定与动态 Huffman）及 CRC 校验
+  native_api.tess             原生 API：ctx 常驻缓冲、路由匹配与全部端点实现（健康检查/查询/下载/删除/分片上传/错误与鉴权）
+  server.tess                 传输层：serve 走 native_net 接受循环，请求读取后统一交 native_api::handle 并直接发送原生响应；兼容包装 read_request_text/write_response 保留
 tests/
   tailor_logic_test.tess      纯逻辑层单元测试（tessc test，直接导入 src/validate.tess 与 src/routes.tess）
-  tailor_plugin_smoke.tess    插件冒烟 + 同进程 TCP 回环端到端（tessc run，覆盖全部端点与错误路径）
+  tailor_plugin_smoke.tess    同进程 TCP 回环端到端冒烟（tessc run，经 native_api 覆盖全部端点与错误路径）
 dist/                         根构建产物（不纳入 Git）
 output/                       临时校验输出（不纳入 Git）
 data/                         默认包存储目录（运行时创建；请加入本地忽略或通过 --data-dir 指定）
 ```
 
-分层与依赖方向（单向无环）：纯逻辑层（`validate` / `routes`，无插件、无 `extern`，可直接 `tessc test`）← 存储/校验/会话层（`store` / `tlbcheck` / `uploads`）← API 层（`api`，使用传输辅助 `reqline`）← 传输层（`server`，使用 `api` 与 `reqline`）← 入口（`main`）。
+分层与依赖方向（单向无环）：纯逻辑层（`validate` / `routes`，无插件、无 `extern`，可直接 `tessc test`）← 存储/校验/会话层（`store` / `tlbcheck` / `uploads`）← API 层（`api`，使用传输辅助 `reqline`）← 传输层（`server`，使用 `api` 与 `reqline`）← 入口（`main`）。服务热路径另有一条不依赖任何插件的原生链：原生基础层（`native_buf` / `native_fs` / `native_validate` / `native_json` / `native_zip`，仅 kernel32 `extern` 与 `native_net` 堆分配）← `native_api` ← `server`（`serve`）；`server` 同时保留旧 `api` 兼容包装。
 
 ## 构建
 

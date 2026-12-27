@@ -15,6 +15,9 @@ import "../src/validate.tess" as validate;
 import "../src/api.tess" as api;
 import "../src/server.tess" as server;
 import "../src/store.tess" as store;
+import "../src/reqline.tess" as reqline;
+import "../src/native_net.tess" as native_net;
+import "../src/native_api.tess" as native_api;
 
 fn expect_text(r: Result<String, Error>, ctx: String) -> String {
     match (r) {
@@ -128,6 +131,32 @@ fn auth_headers(token: String) -> String {
     return expect_text(set, "auth header");
 }
 
+fn native_response_text(raw: String, cfg: api::ServerConfig) -> String {
+    let bytes = expect_bytes(tess_http::string_to_bytes(&raw), "request bytes");
+    let n = bytes.len();
+    let rbuf = native_net::native_alloc(n + 1);
+    check(rbuf != 0, "native request buffer alloc");
+    var i = 0;
+    while (i < n) {
+        let b = bytes[i] as Int;
+        unsafe {
+            store_u8(rbuf + i, b);
+        };
+        i += 1;
+    }
+    let ctx = native_api::ctx_create(cfg.data_dir, cfg.token, cfg.started_tick_ms);
+    check(ctx != 0, "native ctx create");
+    let info = native_net::native_alloc(32);
+    check(info != 0, "native info alloc");
+    let status = native_api::handle(ctx, rbuf, n, info);
+    check(status >= 100 && status <= 599, "native status range");
+    let text = reqline::buffer_text(native_api::response_data(ctx), native_api::response_len(ctx));
+    native_api::ctx_free(ctx);
+    native_net::native_free(info);
+    native_net::native_free(rbuf);
+    return text;
+}
+
 fn exchange(listener: Int, port: Int, cfg: api::ServerConfig, method: String, path: String, headers: String, body: String,) -> String {
     let host = "127.0.0.1";
     let url = format("http://127.0.0.1:{}{}", port, path);
@@ -136,8 +165,8 @@ fn exchange(listener: Int, port: Int, cfg: api::ServerConfig, method: String, pa
     expect_int(tess_http::client_send_request(client, &request, 5000), "client send");
     let stream = expect_int(tess_http::server_accept(listener, 5000), "server accept");
     let raw = expect_text(server::read_request_text(stream), "server read request");
-    let response = api::handle_request(&raw, cfg);
-    expect_unit(server::write_response(stream, response, 5000), "server write response");
+    let response_text = native_response_text(raw, cfg);
+    expect_unit(tess_http::server_write_response(stream, &response_text, 5000), "server write response");
     expect_unit(tess_http::server_close_stream(stream), "server close stream");
     let reply = expect_text(tess_http::client_read_response(client, 5000), "client read response");
     expect_unit(tess_http::client_close(client), "client close");
