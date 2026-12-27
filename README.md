@@ -11,6 +11,7 @@ Tess 语言工程，宿主平台 Windows x86-64（`tessc 0.6.20.0`，手册 v0.6
 - **下载**：原始 `application/octet-stream` 响应（curl / 浏览器 / 通用 HTTP 客户端），以及 `?encoding=base64` 的 JSON 响应（供 Tess `tess_http` 客户端无损读取二进制）。
 - **删除**：按版本删除；最后一个版本删除后自动清理包记录、包目录与索引。
 - **鉴权**：通过 `--token` 或环境变量 `TAILOR_TOKEN` 配置；非空时 `POST`/`PUT`/`DELETE` 写操作必须携带 `Authorization: Bearer <token>`，读操作开放。
+- **配置**：`--data-dir`、`--token` 均支持环境变量 `TAILOR_DATA_DIR`、`TAILOR_TOKEN` 指定，命令行参数优先于环境变量。
 - **包语义**：包名 `[a-z0-9][a-z0-9._-]{0,63}`；版本严格 SemVer 2.0.0（`MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]`）；`latest` 取最高 SemVer（含预发布版本按 SemVer 优先级比较）；未配置时间源，不记录上传时间戳。
 - **统一错误格式**：`{"error":{"code":"...","message":"..."}}`，配合 400 / 401 / 404 / 405 / 409 / 413 / 500 状态码。
 - **插件库使用**：`tess_http`（监听/请求解析/响应/HTTP 客户端）、`tess_json`（元数据与 `tlb.json` 解析、严格 JSON 转义）、`tess_zip`（`.tlb` 归档条目检查与 `tlb.json` 提取、CRC-32）、`tess_thread`（启动基准 `thread_tick_ms` 用于 `uptime_ms`）。
@@ -110,10 +111,12 @@ sh build.sh            # docker build -t tailor-server:0.1.0 -t tailor-server:la
 docker run -d --name tailor-server -p 8080:8080 -v tailor-data:/data tailor-server:latest
 # 可选：启用写操作鉴权
 docker run -d --name tailor-server -p 8080:8080 -v tailor-data:/data -e TAILOR_TOKEN=secret tailor-server:latest
+# 可选：通过环境变量覆盖数据目录（镜像默认 TAILOR_DATA_DIR=/data）
+docker run -d --name tailor-server -p 8080:8080 -v tailor-data:/data -e TAILOR_DATA_DIR=/data tailor-server:latest
 ```
 
 - 脚本先复制 `src/*.tess` 到系统临时目录，用 `native_net_posix.tess` / `native_fs_posix.tess` 覆盖为 Linux 后端，写入无 `[plugins.*]` 的清单，再 `tessc build-runtime --target x86_64-unknown-linux-gnu` 生成 Linux 运行时归档并 `tessc build --target x86_64-unknown-linux-gnu -o tailor_server src/main_posix.tess`；暂存目录在 `finally` 中清理，任一步失败即终止。
-- 产物 `tailor_server` 为 Linux x86-64 ELF（动态链接 `libc.so.6`，约 0.9 MB）；`Dockerfile` 基于 `debian:bookworm-slim`，以非 root 用户 `tailor`（uid 1000）运行，默认 `--host 0.0.0.0 --port 8080 --data-dir /data`，声明 `VOLUME ["/data"]` 与 `EXPOSE 8080`。
+- 产物 `tailor_server` 为 Linux x86-64 ELF（动态链接 `libc.so.6`，约 0.9 MB）；`Dockerfile` 基于 `debian:bookworm-slim`，以非 root 用户 `tailor`（uid 1000）运行，默认 `--host 0.0.0.0 --port 8080` 并经 `ENV TAILOR_DATA_DIR=/data` 指定数据目录，声明 `VOLUME ["/data"]` 与 `EXPOSE 8080`。
 - `build.sh` 为 LF 换行的 POSIX sh 脚本，支持 `IMAGE_NAME` / `IMAGE_TAG` 环境变量覆盖镜像名与标签（默认 `tailor-server` / 清单版本 `0.1.0`）。使用宿主机目录绑定挂载 `/data` 时需保证该目录对容器内 uid 1000 可写。
 - 交叉编译依赖本机 `tessc`（含 `build-runtime --target x86_64-unknown-linux-gnu`）与 `tess-link`，无需 Linux 环境；首次在 Windows 上运行需能写出临时目录。
 
@@ -126,15 +129,15 @@ dist\tailor_server.exe
 # 自定义监听地址、端口、数据目录与写操作 Token
 dist\tailor_server.exe --host 0.0.0.0 --port 8080 --data-dir data --token secret
 
-# Token 也可来自环境变量 TAILOR_TOKEN（--token 优先）；未配置时不鉴权
-$env:TAILOR_TOKEN = "secret"; dist\tailor_server.exe
+# 数据目录与 Token 也可来自环境变量 TAILOR_DATA_DIR / TAILOR_TOKEN（命令行参数优先）
+$env:TAILOR_DATA_DIR = "output/demo-data"; $env:TAILOR_TOKEN = "secret"; dist\tailor_server.exe
 ```
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `--host` | `127.0.0.1` | 监听地址 |
 | `--port` | `8080` | 监听端口（1..65535） |
-| `--data-dir` | `data` | 包存储与临时上传目录 |
+| `--data-dir` | 环境变量 `TAILOR_DATA_DIR`（无或为空则为 `data`） | 包存储与临时上传目录 |
 | `--token` | 环境变量 `TAILOR_TOKEN`（无则为空） | 写操作 Bearer Token；为空表示写操作开放 |
 
 启动后输出监听地址、数据目录与鉴权状态；每个请求打印一行 `METHOD /path -> status`。`--version` 输出版本，`--help` 输出用法。

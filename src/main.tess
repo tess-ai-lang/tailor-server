@@ -4,6 +4,8 @@
 //   tailor_server [--host <addr>] [--port <port>] [--data-dir <dir>] [--token <token>]
 //   tailor_server --version
 //   tailor_server --help
+//
+// 环境变量：TAILOR_DATA_DIR（--data-dir 默认值）、TAILOR_TOKEN（--token 默认值）；命令行优先。
 
 import std::cli;
 import plugin::tess_thread;
@@ -25,9 +27,25 @@ fn print_usage() -> Unit {
     print("options:\n");
     print("  --host      listen address (default 127.0.0.1)\n");
     print("  --port      listen port (default 8080)\n");
-    print("  --data-dir  package storage directory (default data)\n");
+    print("  --data-dir  package storage directory (default env TAILOR_DATA_DIR or data)\n");
     print("  --token     bearer token for write endpoints (default env TAILOR_TOKEN)\n");
     return;
+}
+
+fn env_data_dir() -> String {
+    match (cli::env("TAILOR_DATA_DIR")) {
+        case some(v) => {
+            if (v.len() > 0) {
+                return v;
+            }
+            let fallback: String = DEFAULT_DATA_DIR;
+            return fallback;
+        }
+        case none => {
+            let fallback: String = DEFAULT_DATA_DIR;
+            return fallback;
+        }
+    }
 }
 
 fn env_token() -> String {
@@ -58,7 +76,7 @@ fn parse_port(text: String) -> Result<Int, Error> {
 fn run_server(args: [String]) -> Result<Unit, Error> {
     var host: String = DEFAULT_HOST;
     var port: Int = DEFAULT_PORT;
-    var data_dir: String = DEFAULT_DATA_DIR;
+    var data_dir = env_data_dir();
     var token = env_token();
     var i = 1;
     while (i < args.len()) {

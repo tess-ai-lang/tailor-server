@@ -147,10 +147,12 @@ USER tailor
 VOLUME ["/data"]
 EXPOSE 8080
 
+# Data directory via env: override with docker run -e TAILOR_DATA_DIR=<dir>
+ENV TAILOR_DATA_DIR=/data
 # Optional write auth: docker run -e TAILOR_TOKEN=<token>
 # Persistent data: docker run -v tailor-data:/data
 ENTRYPOINT ["/app/tailor_server"]
-CMD ["--host", "0.0.0.0", "--port", "8080", "--data-dir", "/data"]
+CMD ["--host", "0.0.0.0", "--port", "8080"]
 '@
     $Dockerfile = ($Dockerfile -replace "`r`n", "`n").Replace("__VERSION__", $Version)
     Show-Step "WriteAllText `"$DockerfilePath`""
