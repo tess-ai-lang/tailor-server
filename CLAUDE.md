@@ -8,9 +8,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **Current state: v0.1.0 implemented** — REST-style `/api/v1` registry with chunked upload, list/search, package/version metadata, raw + Base64 download, version delete, optional Bearer token for writes.
 
-- `doc/Tess开发手册-v0.6.7.md` — Tess language and `tessc` toolchain manual (v0.6.7 manual; installed toolchain is `tessc 0.6.16.0`).
+- `doc/Tess开发手册-v0.6.7.md` — Tess language and `tessc` toolchain manual (v0.6.7 manual; installed toolchain is `tessc 0.6.18.0`).
 - `doc/Tess项目规范.md` — authoritative Tess project specification (layout, layering, naming, `tess.toml`, `build.ps1`, tests, examples, validation loop, language pitfalls, Git rules). Written for L2 plugin library repos and examples; this repo applies its general Tess conventions (the root manifest declares only `[package]`/`[build]`/`[plugins.*]`, no `[lib]`).
-- `libs/tess.http.0.1.2.tlb`, `libs/tess.json.0.1.1.tlb`, `libs/tess.thread.0.1.0.tlb`, `libs/tess.zip.0.1.1.tlb` — prebuilt dependency plugin libraries used by `tess.toml` (aliases `tess_http`, `tess_json`, `tess_thread`, `tess_zip`; target `x86_64-pc-windows-msvc`; abiVersion 1). `tess_http` is self-contained (statically embeds `tess_net` 0.1.1). Old `libs/tess.http.0.1.0.tlb` / `libs/tess.http.0.1.1.tlb` / `libs/tess.json.0.1.0.tlb` / `libs/tess.zip.0.1.0.tlb` are kept in `libs/` for reference.
+- `libs/tess.http.0.1.3.tlb`, `libs/tess.json.0.1.1.tlb`, `libs/tess.thread.0.1.0.tlb`, `libs/tess.zip.0.1.1.tlb` — prebuilt dependency plugin libraries used by `tess.toml` (aliases `tess_http`, `tess_json`, `tess_thread`, `tess_zip`; target `x86_64-pc-windows-msvc`; abiVersion 1). `tess_http` is self-contained (statically embeds `tess_net` 0.1.2). Old `libs/tess.http.0.1.0.tlb` / `libs/tess.http.0.1.1.tlb` / `libs/tess.http.0.1.2.tlb` / `libs/tess.json.0.1.0.tlb` / `libs/tess.zip.0.1.0.tlb` are kept in `libs/` for reference.
 - `.claude/skills/eazy-rag-*` — EAZY.RAG collaboration skills for project **Tailor Server** (project ID 20); do not modify unless a task asks.
 - `.mcp.json` — EAZY.RAG MCP config with auth token; gitignored, never commit.
 
@@ -27,8 +27,8 @@ Single-direction layering (no cycles): pure logic ← storage/validation/session
 | `src/store.tess` | wrapper (`std::fs`, `tess_json`) | `data/packages/index.json` + per-package `package.json`, version `.tlb` files, recursive `ensure_dir`, delete cleanup, metadata JSON (de)serialization |
 | `src/tlbcheck.tess` | wrapper (`tess_zip`, `tess_json`, `tess_http`) | validates `.tlb` ZIP (contains `tlb.json` + `plugin.mb`), extracts `schema/alias/target/entry/abiVersion/files` |
 | `src/uploads.tess` | wrapper (`std::fs`, `tess_json`) | upload sessions under `data/tmp/uploads/<id>/` (`session.json`, `<index>.part`), create/load/write/assemble/cleanup |
-| `src/api.tess` | wrapper (`tess_http`, `tess_json`, `tess_thread`, `tess_zip`) | route dispatch, Bearer auth, JSON responses/errors, health/list/detail/version/download/delete/create-upload/chunk/complete/status/abort handlers |
-| `src/server.tess` | wrapper (`tess_http`) | listen/accept/read-request loop, writes API responses, request logging |
+| `src/api.tess` | wrapper (`tess_http`, `tess_json`, `tess_thread`, `tess_zip`) | route dispatch with lazy request-part parsing (`handle_request_with_meta` returns method/path for logging), Bearer auth (header parsing skipped when token disabled), safe-ASCII JSON errors, health/list/detail/version/download/delete/create-upload/chunk/complete/status/abort handlers |
+| `src/server.tess` | wrapper (`tess_http`) | listen/accept loop, zero-String native-buffer request read (`server_read_request_into` + host `load_u8` UTF-8 decode, 64 KiB cap), direct CRLF response header assembly, response write and request logging |
 | `src/main.tess` | entry | CLI options (`--host`, `--port`, `--data-dir`, `--token`; no subcommand — running with no args starts the server), `--version`, `--help`, env `TAILOR_TOKEN`, startup |
 
 Data dir default `data/` (runtime-created; the repo root `data/` dir is not gitignored — use `--data-dir output/...` for local runs or clean up). Temp upload/encode files live under `<data_dir>/tmp/`.
@@ -42,13 +42,13 @@ A host `tess.toml` declares each `.tlb` dependency (path relative to the manifes
 plugin-mode = "static"
 
 [plugins.tess_http]
-tlb = "libs/tess.http.0.1.2.tlb"
+tlb = "libs/tess.http.0.1.3.tlb"
 ```
 
 Host source imports `import plugin::<alias>;` and calls exports as `tess_http::server_listen(...)`. **Every host-side plugin call returns `Result<T, Error>` regardless of the export's declared return type** — this includes `Unit`-returning exports (`server_close_stream`, `zip_buffer_close`) and value exports (`string_to_bytes`, `json_quote`, `zip_crc32`, `request_method`, ...). Use `?` or `match`.
 
 Host-side capabilities used here (see sibling READMEs for full tables):
-- `tess_http` — HTTP/1.1 (cleartext only) server helpers (`server_listen`/`accept`/`read_request`/`respond`/`write_response`/`close_stream`/`close_listener`), protocol parse (`request_method`/`path`/`query`/`headers`/`body`, `build_request`/`build_response`, `header_get`/`header_set`, `query_get`), Base64 helpers, client helpers (`client_connect`/`client_send_request`/`client_read_response`/`client_close`, `request_url`).
+- `tess_http` — HTTP/1.1 (cleartext only) server helpers (`server_listen`/`accept`/`read_request`/`respond`/`write_response`/`close_stream`/`close_listener`, 0.1.3 zero-String `buffer_alloc`/`buffer_free`/`server_read_request_into`), protocol parse (`request_method`/`path`/`query`/`headers`/`body`, `build_request`/`build_response`, `header_get`/`header_set`, `query_get`), Base64 helpers, client helpers (`client_connect`/`client_send_request`/`client_read_response`/`client_close`, `request_url`).
 - `tess_json` — validate/type/pointer getters, `json_quote`/`json_escape`. `max_depth = 128`. Parser is pure Tess with O(n²) string building: keep JSON documents small.
 - `tess_thread` — `thread_tick_ms` used for health `uptime_ms` and upload-id seed. **Tess runtime is single-threaded: never execute Tess code or allocate Tess memory on worker threads**; threads only take a native entry address (`Int`) + one `Int` param.
 - `tess_zip` — `zip_list_entries`/`zip_entry_exists`/`zip_read_entry`/`zip_buffer_bytes`/`zip_buffer_close` (validate uploaded `.tlb`), `zip_crc32`, archive creation (`zip_create_archive`/`zip_add_bytes` used in tests). Archive read/write is in-memory (whole file).
@@ -61,8 +61,10 @@ Host-side capabilities used here (see sibling READMEs for full tables):
 
 > `tess_http` 0.1.2 (statically merged `tess_net` 0.1.1) routes reads/writes through `tess_net` text-passthrough exports (`stream_read_text_timeout` / `stream_write_all_text`) instead of per-byte `[UInt8]` push chains, and export functions pass `&String`/`&[UInt8]` borrows straight through (no per-call copies). Public export API signatures/semantics are unchanged. Behavior notes: write paths (`server_respond` / client send) no longer enforce `timeout_ms` (parameter retained for compatibility), and read decoding is chunked at ≤ 8192 bytes so a multi-byte UTF-8 char split across a read boundary becomes U+FFFD (only affects large non-ASCII messages).
 
+> `tess_http` 0.1.3 (statically merged `tess_net` 0.1.2; built for `tessc 0.6.18+`) single-exit read loops, range-scanned header parsing (no full header-block slice), and adds zero-String native-buffer exports `buffer_alloc`/`buffer_free`/`server_read_request_into`/`client_read_response_into` (87 exports; existing signatures/semantics unchanged). This server uses `server_read_request_into` with a 64 KiB native buffer and decodes UTF-8 to a host `String` in `server.tess` (`unsafe load_u8`, chunked `format`); `api.tess` lazily parses method/path/query/headers/body per route, embeds safe ASCII error code/message without `json_quote`, and `server.tess::write_response` builds the CRLF header block directly (no per-header `header_set`). `tessc 0.6.18` also fixes plugin String return ownership / early-return reassignment release, which is why the 0.1.3 plugin requires it.
+
 - **Tess `String` concatenation (`+`) is O(n²)**; `tess_json::json_quote` / `_escape` and `tess_http::bytes_to_string` / `base64_encode` build strings per-char or per-chunk. Measured: 16 KB concat ≈ 47 ms, 16 KB text `bytes_to_string` ≈ 94 ms (quadratic beyond that); 263 KB Base64 decode ≈ 140 ms, 197 KB `fs::read_text`/`string_to_bytes` ≈ 16–62 ms, `tess_zip` list+read ≈ 125 ms, `build_response` + `string_to_bytes` ≈ 62 ms.
-- **`tess_http::server_read_request` returns a String decoded as UTF-8** (0.1.2: `tess_net` text passthrough in ≤ 8192-byte chunks — no per-byte array building, but still lossy: invalid bytes / cross-chunk chars → U+FFFD). Therefore: request bodies must stay small (hence **chunked upload**, each chunk body ≤ 16384 Base64 chars ≈ 12 KB raw); raw binary request bodies are not usable.
+- **`tess_http::server_read_request` returns a String decoded as UTF-8** (0.1.2: `tess_net` text passthrough in ≤ 8192-byte chunks — no per-byte array building, but still lossy: invalid bytes / cross-chunk chars → U+FFFD). This server instead reads requests via `server_read_request_into` into a 64 KiB caller-allocated native buffer (same lossy UTF-8 decoding, worst-case 3× expansion per ≤8192-byte read) and decodes it to a host `String` in `server::read_request_text`; requests exceeding the buffer are rejected with 400 `invalid_request`. Therefore: request bodies must stay small (hence **chunked upload**, each chunk body ≤ 16384 Base64 chars ≈ 12 KB raw); raw binary request bodies are not usable.
 - **Response binary is byte-exact on the wire**: `fs::read_text` preserves raw bytes in `String`, `build_response` concatenates, `server_respond` writes bytes verbatim. However `tess_http` client `client_read_response` UTF-8-decodes responses — so downloads offer `?encoding=base64` for Tess clients.
 - **Building large ASCII Strings** (download `?encoding=base64`): encode into `[UInt8]` linearly (`validate::base64_encode_array`), then convert via a temp file (`fs::write_bytes` → `fs::read_text` → `fs::remove`) in `api::bytes_to_text_via_file`. Single-threaded server makes the fixed temp filename safe. `?encoding=base64&offset=&limit=` pages raw bytes so Tess clients can keep each response small (≤ 12288 raw bytes ≈ 16384 Base64 chars); raw download rejects `offset`/`limit`.
 - **No `std::fs::list_dir`** (Windows single static enumeration context); package listing uses `data/packages/index.json` instead.
@@ -74,7 +76,7 @@ Host-side capabilities used here (see sibling READMEs for full tables):
 - **Module system**: one `.tess` file = one module; `import "path.tess" as alias;` is relative, `/`-separated, `.tess`-suffixed; no re-export; cycles are `E3007`.
 - **Borrowing**: `&T`/`&var T` only on function parameters borrowing a local/field; literals must be bound to locals first (including plugin calls expecting `&String`/`&[UInt8]`); no reference captures in lambdas.
 - **Cross-module consts / MIR limits**: avoid binary ops/formatting directly on `pub const` from another module and on const-initialized `var`s — bind to a typed local first (`let x: Int = validate::MAX_CHUNK_COUNT;`, `var host: String = DEFAULT_HOST;`) to avoid MIR `E4008` "cannot determine the MIR type"/"not a first-class MIR value"; no const arrays indexed at runtime; `String::is_empty` may be unsupported (use `len() == 0`); index assignment through `&var [T]` params fails (`E4008`); `&var self` can't forward to helpers expecting `&var Struct`.
-- **`extern fn` boundary** (only inside `unsafe { ... }`; params only `Int`/`Float64`; return `Int`/`Float64`/`Unit`; `extern "lib"` bare library name `E9009`). This repo uses no `extern`.
+- **`extern fn` boundary** (only inside `unsafe { ... }`; params only `Int`/`Float64`; return `Int`/`Float64`/`Unit`; `extern "lib"` bare library name `E9009`). This repo uses no `extern`; the only `unsafe` block is `load_u8` in `src/server.tess` (`load_buffer_byte`) reading the native request buffer.
 - **Plugin call results on host** are always `Result<T, Error>` (see above).
 - **Toolchain loop**: exit codes `0` success, `1` compile/test failure, `2` args/IO/toolchain error. `tessc check` fails with `E9007` when a manifest references a missing `.tlb` (the root `tess.toml` references `libs/*.tlb`, which are checked in). `tessc build`/`run` accept one file; `check`/`test`/`fmt`/`doc` accept files or dirs. Format with `tessc fmt` (its output is the only canonical format).
 - **Static plugin build is slow**: `tessc build --plugin-mode=static` compiles all 4 plugins in one process (several minutes, multi-GB RAM); use generous timeouts/background runs when rebuilding.
@@ -88,7 +90,7 @@ Host-side capabilities used here (see sibling READMEs for full tables):
 
 ```bash
 # Toolchain
-tessc --version                     # tessc 0.6.16.0
+tessc --version                     # tessc 0.6.18.0
 
 # Validation loop
 tessc fmt src tests
