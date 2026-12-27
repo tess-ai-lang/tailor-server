@@ -42,7 +42,7 @@ fn expect_percent(text: String) -> String {
 }
 
 fn route_name(method: String, path: String) -> String {
-    match (routes::match_route(method, path)) {
+    match (routes::match_route(&method, &path)) {
         case Health => {
             return "health";
         }

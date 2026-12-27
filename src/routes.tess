@@ -21,18 +21,19 @@ pub enum Route {
     InvalidPath,
 }
 
-fn path_segments(path: String) -> Result<[String], Error> {
+fn path_segments(path: &String) -> Result<[String], Error> {
     var empty_segments: [String] = [];
-    if (path.len() == 0) {
+    let path_text = path.to_string();
+    if (path_text.len() == 0) {
         return ok(empty_segments);
     }
-    if (!path.starts_with("/")) {
+    if (!path_text.starts_with("/")) {
         return err(Error::new("path must start with '/'"));
     }
-    if (path == "/") {
+    if (path_text == "/") {
         return ok(empty_segments);
     }
-    let raw_parts = path.split("/");
+    let raw_parts = path_text.split("/");
     var start = 1;
     var end = raw_parts.len();
     while (end > start + 1 && raw_parts[end - 1].len() == 0) {
@@ -68,7 +69,8 @@ fn not_allowed(allow: String) -> Route {
 /// - `DELETE /api/v1/uploads/{id}`
 /// - `PUT    /api/v1/uploads/{id}/chunks/{index}`
 /// - `PUT    /api/v1/uploads/{id}/complete`
-pub fn match_route(method: String, path: String) -> Route {
+pub fn match_route(method: &String, path: &String) -> Route {
+    let method_text = method.to_string();
     var segs: [String] = [];
     match (path_segments(path)) {
         case ok(v) => {
@@ -80,7 +82,7 @@ pub fn match_route(method: String, path: String) -> Route {
     }
     let count = segs.len();
     if (count == 1 && segs[0] == "health") {
-        if (method == "GET") {
+        if (method_text == "GET") {
             return Route::Health;
         }
         let allow = "GET".to_string();
@@ -88,14 +90,14 @@ pub fn match_route(method: String, path: String) -> Route {
     }
     if (count >= 3 && segs[0] == "api" && segs[1] == "v1" && segs[2] == "packages") {
         if (count == 3) {
-            if (method == "GET") {
+            if (method_text == "GET") {
                 return Route::ListPackages;
             }
             let allow = "GET".to_string();
             return not_allowed(allow);
         }
         if (count == 4) {
-            if (method == "GET") {
+            if (method_text == "GET") {
                 return Route::PackageDetail(segs[3]);
             }
             let allow = "GET".to_string();
@@ -104,10 +106,10 @@ pub fn match_route(method: String, path: String) -> Route {
         if (count == 6 && segs[4] == "versions") {
             let name = segs[3];
             let version = segs[5];
-            if (method == "GET") {
+            if (method_text == "GET") {
                 return Route::VersionMeta(name, version);
             }
-            if (method == "DELETE") {
+            if (method_text == "DELETE") {
                 return Route::DeleteVersion(name, version);
             }
             let allow = "GET, DELETE".to_string();
@@ -116,14 +118,14 @@ pub fn match_route(method: String, path: String) -> Route {
         if (count == 7 && segs[4] == "versions" && segs[6] == "uploads") {
             let name = segs[3];
             let version = segs[5];
-            if (method == "POST") {
+            if (method_text == "POST") {
                 return Route::CreateUpload(name, version);
             }
             let allow = "POST".to_string();
             return not_allowed(allow);
         }
         if (count == 7 && segs[4] == "versions" && segs[6] == "download") {
-            if (method == "GET") {
+            if (method_text == "GET") {
                 return Route::Download(segs[3], segs[5]);
             }
             let allow = "GET".to_string();
@@ -134,24 +136,24 @@ pub fn match_route(method: String, path: String) -> Route {
     if (count >= 4 && segs[0] == "api" && segs[1] == "v1" && segs[2] == "uploads") {
         let upload_id = segs[3];
         if (count == 4) {
-            if (method == "GET") {
+            if (method_text == "GET") {
                 return Route::UploadStatus(upload_id);
             }
-            if (method == "DELETE") {
+            if (method_text == "DELETE") {
                 return Route::AbortUpload(upload_id);
             }
             let allow = "GET, DELETE".to_string();
             return not_allowed(allow);
         }
         if (count == 5 && segs[4] == "complete") {
-            if (method == "PUT") {
+            if (method_text == "PUT") {
                 return Route::CompleteUpload(upload_id);
             }
             let allow = "PUT".to_string();
             return not_allowed(allow);
         }
         if (count == 6 && segs[4] == "chunks") {
-            if (method == "PUT") {
+            if (method_text == "PUT") {
                 return Route::UploadChunk(upload_id, segs[5]);
             }
             let allow = "PUT".to_string();

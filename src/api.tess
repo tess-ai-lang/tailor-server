@@ -9,6 +9,7 @@ import plugin::tess_thread;
 import plugin::tess_zip;
 import "validate.tess" as validate;
 import "routes.tess" as routes;
+import "reqline.tess" as reqline;
 import "store.tess" as store;
 import "tlbcheck.tess" as tlbcheck;
 import "uploads.tess" as uploads;
@@ -53,35 +54,54 @@ struct ResolvedVersion {
 // ---- 响应构造 ----
 
 fn quote_text(text: String) -> String {
+    var out = "\"\"";
     match (tess_json::json_quote(&text)) {
         case ok(v) => {
-            return v;
+            out = v;
         }
-        case err(_) => {
-            return "\"\"";
-        }
+        case err(_) => {}
     }
+    return out;
 }
 
-fn is_json_plain(text: String) -> Bool {
-    let n = text.len();
+fn is_json_plain(text: &String) -> Bool {
+    let body = text.to_string();
+    let n = body.len();
+    var plain = true;
     var i = 0;
     while (i < n) {
-        let b = string::byte_at(text, i);
+        let b = string::byte_at(body, i);
         if (b < 0x20 || b > 0x7E || b == 0x22 || b == 0x5C) {
-            return false;
+            plain = false;
+            break;
         }
         i += 1;
     }
-    return true;
+    return plain;
 }
 
 /// 安全可打印 ASCII 直接加引号嵌入（不调用插件 `json_quote`），其余字符回退转义。
 fn json_text(text: String) -> String {
-    if (is_json_plain(text)) {
-        return format("\"{}\"", text);
+    var out = "";
+    if (is_json_plain(&text)) {
+        out = format("\"{}\"", text);
+    } else {
+        out = quote_text(text);
     }
-    return quote_text(text);
+    return out;
+}
+
+/// 构造错误 JSON 正文：code/message 均为安全可打印 ASCII 时单次 `format` 直接拼入。
+fn error_body(code: &String, message: &String) -> String {
+    let code_text = code.to_string();
+    let message_text = message.to_string();
+    var body = "";
+    if (is_json_plain(&code_text) && is_json_plain(&message_text)) {
+        body = format("{{\"error\":{{\"code\":\"{}\",\"message\":\"{}\"}}}}", code_text, message_text);
+    } else {
+        body = format("{{\"error\":{{\"code\":{},\"message\":{}}}}}", json_text(code_text), json_text(message_text),);
+    }
+    return body;
 }
 
 fn json_response(status: Int, body: String) -> HttpResponse {
@@ -97,7 +117,7 @@ fn json_response(status: Int, body: String) -> HttpResponse {
 
 /// 构造统一错误响应：`{"error":{"code":"...","message":"..."}}`。
 pub fn error_response(status: Int, code: String, message: String) -> HttpResponse {
-    let body = format("{{\"error\":{{\"code\":{},\"message\":{}}}}}", json_text(code), json_text(message),);
+    let body = error_body(&code, &message);
     return json_response(status, body);
 }
 
@@ -107,7 +127,7 @@ fn error_response_with_header(status: Int, code: String, message: String, header
         name: header_name,
         value: header_value,
     });
-    let body = format("{{\"error\":{{\"code\":{},\"message\":{}}}}}", json_text(code), json_text(message),);
+    let body = error_body(&code, &message);
     let ct = "application/json; charset=utf-8".to_string();
     return HttpResponse {
         status: status,
@@ -126,70 +146,70 @@ fn map_store_error(e: Error) -> HttpResponse {
 
 // ---- 请求解析 ----
 
-fn safe_request_method(request: String) -> String {
-    match (tess_http::request_method(&request)) {
+fn safe_request_method(request: &String) -> String {
+    var out = "";
+    match (tess_http::request_method(request)) {
         case ok(v) => {
-            return v;
+            out = v;
         }
-        case err(_) => {
-            return "";
-        }
+        case err(_) => {}
     }
+    return out;
 }
 
-fn safe_request_path(request: String) -> String {
-    match (tess_http::request_path(&request)) {
+fn safe_request_path(request: &String) -> String {
+    var out = "";
+    match (tess_http::request_path(request)) {
         case ok(v) => {
-            return v;
+            out = v;
         }
-        case err(_) => {
-            return "";
-        }
+        case err(_) => {}
     }
+    return out;
 }
 
-fn safe_request_query(request: String) -> String {
-    match (tess_http::request_query(&request)) {
+fn safe_request_query(request: &String) -> String {
+    var out = "";
+    match (tess_http::request_query(request)) {
         case ok(v) => {
-            return v;
+            out = v;
         }
-        case err(_) => {
-            return "";
-        }
+        case err(_) => {}
     }
+    return out;
 }
 
-fn safe_request_headers(request: String) -> String {
-    match (tess_http::request_headers(&request)) {
+fn safe_request_headers(request: &String) -> String {
+    var out = "";
+    match (tess_http::request_headers(request)) {
         case ok(v) => {
-            return v;
+            out = v;
         }
-        case err(_) => {
-            return "";
-        }
+        case err(_) => {}
     }
+    return out;
 }
 
-fn safe_header_get(headers: String, name: String) -> String {
-    match (tess_http::header_get(&headers, &name)) {
+fn safe_header_get(headers: &String, name: &String) -> String {
+    var out = "";
+    match (tess_http::header_get(headers, name)) {
         case ok(v) => {
-            return v;
+            out = v;
         }
-        case err(_) => {
-            return "";
-        }
+        case err(_) => {}
     }
+    return out;
 }
 
-fn safe_query_get(query: String, name: String) -> String {
-    match (tess_http::query_get(&query, &name)) {
+fn safe_query_get(query: &String, name: &String) -> String {
+    var out = "";
+    match (tess_http::query_get(query, name)) {
         case ok(v) => {
-            return v;
+            out = v;
         }
-        case err(_) => {
-            return "";
-        }
+        case err(_) => {}
     }
+    return out;
 }
 
 fn tick_now() -> Int {
@@ -228,7 +248,7 @@ fn is_authorized(cfg: ServerConfig, headers: String) -> Bool {
         return true;
     }
     let header_name = "Authorization".to_string();
-    let provided = safe_header_get(headers, header_name);
+    let provided = safe_header_get(&headers, &header_name);
     let expected = "Bearer " + cfg.token;
     return provided == expected;
 }
@@ -295,7 +315,7 @@ fn handle_health(cfg: ServerConfig) -> HttpResponse {
 
 fn handle_list_packages(cfg: ServerConfig, query: String) -> HttpResponse {
     let q_key = "q".to_string();
-    let q = safe_query_get(query, q_key).trim();
+    let q = safe_query_get(&query, &q_key).trim();
     var names: [String] = [];
     match (store::package_names(cfg.data_dir)) {
         case ok(v) => {
@@ -407,11 +427,11 @@ fn handle_download(cfg: ServerConfig, name: String, requested: String, query: St
         return invalid_version_response(requested);
     }
     let enc_key = "encoding".to_string();
-    let encoding = safe_query_get(query, enc_key).trim();
+    let encoding = safe_query_get(&query, &enc_key).trim();
     let offset_key = "offset".to_string();
     let limit_key = "limit".to_string();
-    let offset_text = safe_query_get(query, offset_key).trim();
-    let limit_text = safe_query_get(query, limit_key).trim();
+    let offset_text = safe_query_get(&query, &offset_key).trim();
+    let limit_text = safe_query_get(&query, &limit_key).trim();
     var resolved = ResolvedVersion {
         rec: store::VersionRecord {
             name: "",
@@ -888,113 +908,269 @@ fn handle_abort_upload(cfg: ServerConfig, upload_id: String, headers: String) ->
 
 // ---- 入口 ----
 
-fn request_headers_for(cfg: &ServerConfig, request: String) -> String {
+fn request_headers_for(cfg: &ServerConfig, request: &String) -> String {
+    var out = "";
     let token = cfg.token;
-    if (token.len() == 0) {
-        return "";
+    if (token.len() > 0) {
+        out = safe_request_headers(request);
     }
-    return safe_request_headers(request);
+    return out;
 }
 
-fn request_outcome(response: HttpResponse, method: String, path: String) -> RequestOutcome {
-    return RequestOutcome {
+fn request_body_or_error(request: &String) -> Result<String, Error> {
+    return tess_http::request_body(request);
+}
+
+/// 处理一条完整 HTTP 请求报文，返回待写出的响应（兼容包装：临时分配请求行暂存缓冲）。
+pub fn handle_request(request: &String, cfg: ServerConfig) -> HttpResponse {
+    let cap = request.len() + 2;
+    var scratch = 0;
+    match (tess_http::buffer_alloc(cap)) {
+        case ok(v) => {
+            scratch = v;
+        }
+        case err(_) => {
+            scratch = 0;
+        }
+    }
+    let outcome = handle_request_with_meta(request, cfg, scratch, cap);
+    if (scratch != 0) {
+        match (tess_http::buffer_free(scratch)) {
+            case ok(_) => {}
+            case err(_) => {}
+        }
+    }
+    return outcome.response;
+}
+
+/// 处理一条完整 HTTP 请求报文，返回响应与解析后的 method/path。
+/// 请求串按 `&String` 借用且本函数保持单出口（末尾统一返回），
+/// 避免按值新鲜请求串在提前返回路径上的引用计数泄漏。
+/// `scratch`/`scratch_cap` 为调用方复用的原生缓冲，供 `request_line_into` 暂存 method/path。
+pub fn handle_request_with_meta(request: &String, cfg: ServerConfig, scratch: Int, scratch_cap: Int) -> RequestOutcome {
+    let line = reqline::parse_request_line(request, scratch, scratch_cap);
+    let method = line.method;
+    let path = line.path;
+    var response = HttpResponse {
+        status: 500,
+        content_type: "",
+        headers: [],
+        body: "",
+    };
+    if (method.len() == 0) {
+        response = error_response(400, "invalid_request".to_string(), "malformed HTTP request".to_string(),);
+    } else {
+        let route = routes::match_route(&method, &path);
+        match (route) {
+            case Health => {
+                response = handle_health(cfg);
+            }
+            case ListPackages => {
+                let query = safe_request_query(request);
+                response = handle_list_packages(cfg, query);
+            }
+            case PackageDetail(name) => {
+                response = handle_package_detail(cfg, name);
+            }
+            case VersionMeta(name, version) => {
+                response = handle_version_meta(cfg, name, version);
+            }
+            case Download(name, version) => {
+                let query = safe_request_query(request);
+                response = handle_download(cfg, name, version, query);
+            }
+            case DeleteVersion(name, version) => {
+                let headers = request_headers_for(&cfg, request);
+                response = handle_delete_version(cfg, name, version, headers);
+            }
+            case CreateUpload(name, version) => {
+                let headers = request_headers_for(&cfg, request);
+                var body = "";
+                var body_ok = true;
+                var body_error = "";
+                match (request_body_or_error(request)) {
+                    case ok(v) => {
+                        body = v;
+                    }
+                    case err(e) => {
+                        body_ok = false;
+                        body_error = e.message;
+                    }
+                }
+                if (body_ok) {
+                    response = handle_create_upload(cfg, name, version, headers, body);
+                } else {
+                    response = error_response(400, "invalid_payload".to_string(), format("invalid request body: {}", body_error),);
+                }
+            }
+            case UploadStatus(upload_id) => {
+                response = handle_upload_status(cfg, upload_id);
+            }
+            case UploadChunk(upload_id, index_text) => {
+                let headers = request_headers_for(&cfg, request);
+                var body = "";
+                var body_ok = true;
+                var body_error = "";
+                match (request_body_or_error(request)) {
+                    case ok(v) => {
+                        body = v;
+                    }
+                    case err(e) => {
+                        body_ok = false;
+                        body_error = e.message;
+                    }
+                }
+                if (body_ok) {
+                    response = handle_upload_chunk(cfg, upload_id, index_text, headers, body);
+                } else {
+                    response = error_response(400, "invalid_payload".to_string(), format("invalid request body: {}", body_error),);
+                }
+            }
+            case CompleteUpload(upload_id) => {
+                let headers = request_headers_for(&cfg, request);
+                response = handle_complete_upload(cfg, upload_id, headers);
+            }
+            case AbortUpload(upload_id) => {
+                let headers = request_headers_for(&cfg, request);
+                response = handle_abort_upload(cfg, upload_id, headers);
+            }
+            case NotFound => {
+                response = error_response(404, "not_found".to_string(), format("no such endpoint: {} {}", method, path),);
+            }
+            case MethodNotAllowed(allow) => {
+                response = error_response_with_header(405, "method_not_allowed".to_string(), format("method {} is not allowed for {}", method, path), "Allow".to_string(), allow,);
+            }
+            case InvalidPath => {
+                response = error_response(400, "invalid_path".to_string(), format("invalid request path: '{}'", path),);
+            }
+        }
+    }
+    let outcome = RequestOutcome {
         response: response,
         method: method,
         path: path,
     };
+    return outcome;
 }
 
-fn request_body_or_error(request: String) -> Result<String, Error> {
-    return tess_http::request_body(&request);
-}
-
-/// 处理一条完整 HTTP 请求报文，返回待写出的响应。
-pub fn handle_request(request: String, cfg: ServerConfig) -> HttpResponse {
-    let outcome = handle_request_with_meta(request, cfg);
-    return outcome.response;
-}
-
-/// 处理一条完整 HTTP 请求报文，返回响应与已解析的 method/path（按路由懒解析请求部件）。
-pub fn handle_request_with_meta(request: String, cfg: ServerConfig) -> RequestOutcome {
-    let method = safe_request_method(request);
-    let path = safe_request_path(request);
+/// 处理一条 HTTP 请求（热路径）：method/path 由传输层直接从复用的原生请求缓冲解析，
+/// 仅对需要 query/headers/body 的路由才把请求缓冲解码为宿主串，避免把整条新鲜请求串
+/// 传入函数导致缓冲区被滞留；本函数同样保持单出口。
+pub fn handle_request_from_buffer(method: String, path: String, req_buf: Int, req_len: Int, cfg: ServerConfig) -> RequestOutcome {
+    var response = HttpResponse {
+        status: 500,
+        content_type: "",
+        headers: [],
+        body: "",
+    };
     if (method.len() == 0) {
-        let response = error_response(400, "invalid_request".to_string(), "malformed HTTP request".to_string(),);
-        return request_outcome(response, method, path);
-    }
-    let route = routes::match_route(method, path);
-    match (route) {
-        case Health => {
-            return request_outcome(handle_health(cfg), method, path);
-        }
-        case ListPackages => {
-            let query = safe_request_query(request);
-            return request_outcome(handle_list_packages(cfg, query), method, path);
-        }
-        case PackageDetail(name) => {
-            return request_outcome(handle_package_detail(cfg, name), method, path);
-        }
-        case VersionMeta(name, version) => {
-            return request_outcome(handle_version_meta(cfg, name, version), method, path);
-        }
-        case Download(name, version) => {
-            let query = safe_request_query(request);
-            return request_outcome(handle_download(cfg, name, version, query), method, path);
-        }
-        case DeleteVersion(name, version) => {
-            let headers = request_headers_for(&cfg, request);
-            return request_outcome(handle_delete_version(cfg, name, version, headers), method, path);
-        }
-        case CreateUpload(name, version) => {
-            let headers = request_headers_for(&cfg, request);
-            var body = "";
-            match (request_body_or_error(request)) {
-                case ok(v) => {
-                    body = v;
+        response = error_response(400, "invalid_request".to_string(), "malformed HTTP request".to_string(),);
+    } else {
+        let route = routes::match_route(&method, &path);
+        match (route) {
+            case Health => {
+                response = handle_health(cfg);
+            }
+            case ListPackages => {
+                let request = reqline::buffer_text(req_buf, req_len);
+                let query = safe_request_query(&request);
+                response = handle_list_packages(cfg, query);
+            }
+            case PackageDetail(name) => {
+                response = handle_package_detail(cfg, name);
+            }
+            case VersionMeta(name, version) => {
+                response = handle_version_meta(cfg, name, version);
+            }
+            case Download(name, version) => {
+                let request = reqline::buffer_text(req_buf, req_len);
+                let query = safe_request_query(&request);
+                response = handle_download(cfg, name, version, query);
+            }
+            case DeleteVersion(name, version) => {
+                var headers = "";
+                if (cfg.token.len() > 0) {
+                    let request = reqline::buffer_text(req_buf, req_len);
+                    headers = safe_request_headers(&request);
                 }
-                case err(e) => {
-                    let response = error_response(400, "invalid_payload".to_string(), format("invalid request body: {}", e.message),);
-                    return request_outcome(response, method, path);
+                response = handle_delete_version(cfg, name, version, headers);
+            }
+            case CreateUpload(name, version) => {
+                let request = reqline::buffer_text(req_buf, req_len);
+                let headers = request_headers_for(&cfg, &request);
+                var body = "";
+                var body_ok = true;
+                var body_error = "";
+                match (request_body_or_error(&request)) {
+                    case ok(v) => {
+                        body = v;
+                    }
+                    case err(e) => {
+                        body_ok = false;
+                        body_error = e.message;
+                    }
+                }
+                if (body_ok) {
+                    response = handle_create_upload(cfg, name, version, headers, body);
+                } else {
+                    response = error_response(400, "invalid_payload".to_string(), format("invalid request body: {}", body_error),);
                 }
             }
-            return request_outcome(handle_create_upload(cfg, name, version, headers, body), method, path);
-        }
-        case UploadStatus(upload_id) => {
-            return request_outcome(handle_upload_status(cfg, upload_id), method, path);
-        }
-        case UploadChunk(upload_id, index_text) => {
-            let headers = request_headers_for(&cfg, request);
-            var body = "";
-            match (request_body_or_error(request)) {
-                case ok(v) => {
-                    body = v;
+            case UploadStatus(upload_id) => {
+                response = handle_upload_status(cfg, upload_id);
+            }
+            case UploadChunk(upload_id, index_text) => {
+                let request = reqline::buffer_text(req_buf, req_len);
+                let headers = request_headers_for(&cfg, &request);
+                var body = "";
+                var body_ok = true;
+                var body_error = "";
+                match (request_body_or_error(&request)) {
+                    case ok(v) => {
+                        body = v;
+                    }
+                    case err(e) => {
+                        body_ok = false;
+                        body_error = e.message;
+                    }
                 }
-                case err(e) => {
-                    let response = error_response(400, "invalid_payload".to_string(), format("invalid request body: {}", e.message),);
-                    return request_outcome(response, method, path);
+                if (body_ok) {
+                    response = handle_upload_chunk(cfg, upload_id, index_text, headers, body);
+                } else {
+                    response = error_response(400, "invalid_payload".to_string(), format("invalid request body: {}", body_error),);
                 }
             }
-            return request_outcome(handle_upload_chunk(cfg, upload_id, index_text, headers, body), method, path);
-        }
-        case CompleteUpload(upload_id) => {
-            let headers = request_headers_for(&cfg, request);
-            return request_outcome(handle_complete_upload(cfg, upload_id, headers), method, path);
-        }
-        case AbortUpload(upload_id) => {
-            let headers = request_headers_for(&cfg, request);
-            return request_outcome(handle_abort_upload(cfg, upload_id, headers), method, path);
-        }
-        case NotFound => {
-            let response = error_response(404, "not_found".to_string(), format("no such endpoint: {} {}", method, path),);
-            return request_outcome(response, method, path);
-        }
-        case MethodNotAllowed(allow) => {
-            let response = error_response_with_header(405, "method_not_allowed".to_string(), format("method {} is not allowed for {}", method, path), "Allow".to_string(), allow,);
-            return request_outcome(response, method, path);
-        }
-        case InvalidPath => {
-            let response = error_response(400, "invalid_path".to_string(), format("invalid request path: '{}'", path),);
-            return request_outcome(response, method, path);
+            case CompleteUpload(upload_id) => {
+                var headers = "";
+                if (cfg.token.len() > 0) {
+                    let request = reqline::buffer_text(req_buf, req_len);
+                    headers = safe_request_headers(&request);
+                }
+                response = handle_complete_upload(cfg, upload_id, headers);
+            }
+            case AbortUpload(upload_id) => {
+                var headers = "";
+                if (cfg.token.len() > 0) {
+                    let request = reqline::buffer_text(req_buf, req_len);
+                    headers = safe_request_headers(&request);
+                }
+                response = handle_abort_upload(cfg, upload_id, headers);
+            }
+            case NotFound => {
+                response = error_response(404, "not_found".to_string(), format("no such endpoint: {} {}", method, path),);
+            }
+            case MethodNotAllowed(allow) => {
+                response = error_response_with_header(405, "method_not_allowed".to_string(), format("method {} is not allowed for {}", method, path), "Allow".to_string(), allow,);
+            }
+            case InvalidPath => {
+                response = error_response(400, "invalid_path".to_string(), format("invalid request path: '{}'", path),);
+            }
         }
     }
+    let outcome = RequestOutcome {
+        response: response,
+        method: method,
+        path: path,
+    };
+    return outcome;
 }

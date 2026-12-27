@@ -136,7 +136,7 @@ fn exchange(listener: Int, port: Int, cfg: api::ServerConfig, method: String, pa
     expect_int(tess_http::client_send_request(client, &request, 5000), "client send");
     let stream = expect_int(tess_http::server_accept(listener, 5000), "server accept");
     let raw = expect_text(server::read_request_text(stream), "server read request");
-    let response = api::handle_request(raw, cfg);
+    let response = api::handle_request(&raw, cfg);
     expect_unit(server::write_response(stream, response, 5000), "server write response");
     expect_unit(tess_http::server_close_stream(stream), "server close stream");
     let reply = expect_text(tess_http::client_read_response(client, 5000), "client read response");

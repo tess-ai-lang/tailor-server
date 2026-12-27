@@ -1,151 +1,204 @@
 // Tailor Server 服务端传输层：基于 tess_http 的监听与同步请求循环。
-// 请求读取走 tess.http 0.1.3 的零 String 原生缓冲导出（server_read_request_into），
-// 宿主用 unsafe load_u8 将原生缓冲中的 UTF-8 文本解码组串；
-// 响应头直接拼接 CRLF 头部块，不再逐个头调用 header_set。
+// 请求读取走 tess.http 的零 String 原生缓冲导出（server_read_request_into），64 KiB 原生缓冲在
+// 服务启动时一次性分配并在请求间复用；请求行由 reqline::parse_native_request_line 直接从该缓冲
+// 解析，只有需要 query/headers/body 的路由才由 api 层解码整条请求文本（避免新鲜请求串经函数
+// 传递后被滞留）。响应由宿主直接拼好完整报文文本后经 server_write_response 写出。
 
 import plugin::tess_http;
 import "api.tess" as api;
+import "reqline.tess" as reqline;
 
 const ACCEPT_TIMEOUT_MS: Int = 1000;
 const IO_TIMEOUT_MS: Int = 30000;
 const READ_BUFFER_CAP: Int = 65536;
 
-/// 将 API 层响应写出到客户端流（构建 HTTP/1.1 响应头 + 正文并发送）。
+/// 状态码标准短语（与 tess_http 插件 `status_text` 保持一致）。
+fn status_reason(status: Int) -> String {
+    match (status) {
+        case 100 => {
+            return "Continue";
+        }
+        case 101 => {
+            return "Switching Protocols";
+        }
+        case 102 => {
+            return "Processing";
+        }
+        case 103 => {
+            return "Early Hints";
+        }
+        case 200 => {
+            return "OK";
+        }
+        case 201 => {
+            return "Created";
+        }
+        case 202 => {
+            return "Accepted";
+        }
+        case 203 => {
+            return "Non-Authoritative Information";
+        }
+        case 204 => {
+            return "No Content";
+        }
+        case 205 => {
+            return "Reset Content";
+        }
+        case 206 => {
+            return "Partial Content";
+        }
+        case 300 => {
+            return "Multiple Choices";
+        }
+        case 301 => {
+            return "Moved Permanently";
+        }
+        case 302 => {
+            return "Found";
+        }
+        case 303 => {
+            return "See Other";
+        }
+        case 304 => {
+            return "Not Modified";
+        }
+        case 307 => {
+            return "Temporary Redirect";
+        }
+        case 308 => {
+            return "Permanent Redirect";
+        }
+        case 400 => {
+            return "Bad Request";
+        }
+        case 401 => {
+            return "Unauthorized";
+        }
+        case 402 => {
+            return "Payment Required";
+        }
+        case 403 => {
+            return "Forbidden";
+        }
+        case 404 => {
+            return "Not Found";
+        }
+        case 405 => {
+            return "Method Not Allowed";
+        }
+        case 406 => {
+            return "Not Acceptable";
+        }
+        case 407 => {
+            return "Proxy Authentication Required";
+        }
+        case 408 => {
+            return "Request Timeout";
+        }
+        case 409 => {
+            return "Conflict";
+        }
+        case 410 => {
+            return "Gone";
+        }
+        case 411 => {
+            return "Length Required";
+        }
+        case 412 => {
+            return "Precondition Failed";
+        }
+        case 413 => {
+            return "Payload Too Large";
+        }
+        case 414 => {
+            return "URI Too Long";
+        }
+        case 415 => {
+            return "Unsupported Media Type";
+        }
+        case 416 => {
+            return "Range Not Satisfiable";
+        }
+        case 417 => {
+            return "Expectation Failed";
+        }
+        case 426 => {
+            return "Upgrade Required";
+        }
+        case 429 => {
+            return "Too Many Requests";
+        }
+        case 500 => {
+            return "Internal Server Error";
+        }
+        case 501 => {
+            return "Not Implemented";
+        }
+        case 502 => {
+            return "Bad Gateway";
+        }
+        case 503 => {
+            return "Service Unavailable";
+        }
+        case 504 => {
+            return "Gateway Timeout";
+        }
+        case 505 => {
+            return "HTTP Version Not Supported";
+        }
+        default => {
+            return "Unknown";
+        }
+    }
+}
+
+/// 将 API 层响应写出到客户端流：宿主拼完整 HTTP/1.1 响应文本（状态行 + Content-Type
+/// + 响应头 + Content-Length + Connection: close + 空行 + 正文，与插件 build_response 一致），
+/// 经 `server_write_response` 直写，避免插件内响应串构造残留。
 pub fn write_response(stream: Int, response: api::HttpResponse, timeout_ms: Int,) -> Result<Unit, Error> {
     let ct_value = response.content_type;
-    var headers = format("Content-Type: {}\r\n", ct_value);
+    let status = response.status;
+    let reason = status_reason(status);
+    let body = response.body;
+    var text = format("HTTP/1.1 {} {}\r\nContent-Type: {}\r\n", status, reason, ct_value);
     var i = 0;
     while (i < response.headers.len()) {
         let pair = response.headers[i];
-        headers = headers + format("{}: {}\r\n", pair.name, pair.value);
+        text = text + format("{}: {}\r\n", pair.name, pair.value);
         i += 1;
     }
-    let body = response.body;
-    let status = response.status;
-    return tess_http::server_respond(stream, status, &headers, &body, timeout_ms);
+    text = text + format("Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    text = text + body;
+    return tess_http::server_write_response(stream, &text, timeout_ms);
 }
 
 // ---- 零 String 原生缓冲读请求 ----
 
-fn load_buffer_byte(ptr: Int, offset: Int) -> Int {
-    var value = 0;
-    unsafe {
-        value = load_u8(ptr + offset);
-    };
-    return value;
+/// 读取一条完整 HTTP 请求并写入调用方复用的原生缓冲，返回写入的字节数（零 String）。
+fn read_request_raw(stream: Int, buf: Int, cap: Int) -> Result<Int, Error> {
+    if (buf == 0) {
+        return err(Error::new("out of memory: failed to allocate request buffer"));
+    }
+    return tess_http::server_read_request_into(stream, IO_TIMEOUT_MS, buf, cap);
 }
 
-/// 将原生缓冲中的 UTF-8 文本（`length` 字节）解码并组装为宿主 String。
-fn buffer_text(buffer: Int, length: Int) -> String {
-    var out = "";
-    var chunk = "";
-    var chunk_len = 0;
-    var c0 = 0;
-    var c1 = 0;
-    var c2 = 0;
-    var c3 = 0;
-    var c4 = 0;
-    var c5 = 0;
-    var c6 = 0;
-    var c7 = 0;
-    var pending = 0;
-    let n = length;
-    var i = 0;
-    while (i < n) {
-        let b0 = load_buffer_byte(buffer, i);
-        var need = 1;
-        var cp = b0;
-        if (b0 < 0x80) {
-            need = 1;
-            cp = b0;
-        } else if (b0 >= 0xF0 && b0 <= 0xF7) {
-            need = 4;
-            cp = b0 & 0x07;
-        } else if (b0 >= 0xE0) {
-            need = 3;
-            cp = b0 & 0x0F;
-        } else if (b0 >= 0xC0) {
-            need = 2;
-            cp = b0 & 0x1F;
-        } else {
-            need = 1;
-            cp = 0xFFFD;
+/// 读取一条完整 HTTP 请求并解码为宿主报文文本（兼容包装：供测试与兼容 API 使用）。
+fn read_request_into(stream: Int, buf: Int, cap: Int) -> Result<String, Error> {
+    var read_len = 0;
+    match (read_request_raw(stream, buf, cap)) {
+        case ok(v) => {
+            read_len = v;
         }
-        var valid = true;
-        if (i + need > n) {
-            valid = false;
+        case err(e) => {
+            return err(e);
         }
-        if (valid && need > 1) {
-            var k = 1;
-            while (k < need) {
-                let bx = load_buffer_byte(buffer, i + k);
-                if ((bx & 0xC0) != 0x80) {
-                    valid = false;
-                    break;
-                }
-                cp = (cp << 6) | (bx & 0x3F);
-                k += 1;
-            }
-        }
-        if (!valid) {
-            need = 1;
-            cp = 0xFFFD;
-        }
-        if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
-            cp = 0xFFFD;
-        }
-        if (pending == 0) {
-            c0 = cp;
-        } else if (pending == 1) {
-            c1 = cp;
-        } else if (pending == 2) {
-            c2 = cp;
-        } else if (pending == 3) {
-            c3 = cp;
-        } else if (pending == 4) {
-            c4 = cp;
-        } else if (pending == 5) {
-            c5 = cp;
-        } else if (pending == 6) {
-            c6 = cp;
-        } else {
-            c7 = cp;
-        }
-        pending += 1;
-        if (pending == 8) {
-            chunk = chunk + format("{}{}{}{}{}{}{}{}", c0 as Char, c1 as Char, c2 as Char, c3 as Char, c4 as Char, c5 as Char, c6 as Char, c7 as Char,);
-            chunk_len += 8;
-            pending = 0;
-            if (chunk_len >= 128) {
-                out = out + chunk;
-                chunk = "";
-                chunk_len = 0;
-            }
-        }
-        i += need;
     }
-    if (pending == 1) {
-        chunk = chunk + format("{}", c0 as Char);
-    } else if (pending == 2) {
-        chunk = chunk + format("{}{}", c0 as Char, c1 as Char);
-    } else if (pending == 3) {
-        chunk = chunk + format("{}{}{}", c0 as Char, c1 as Char, c2 as Char);
-    } else if (pending == 4) {
-        chunk = chunk + format("{}{}{}{}", c0 as Char, c1 as Char, c2 as Char, c3 as Char);
-    } else if (pending == 5) {
-        chunk = chunk + format("{}{}{}{}{}", c0 as Char, c1 as Char, c2 as Char, c3 as Char, c4 as Char);
-    } else if (pending == 6) {
-        chunk = chunk + format("{}{}{}{}{}{}", c0 as Char, c1 as Char, c2 as Char, c3 as Char, c4 as Char, c5 as Char);
-    } else if (pending == 7) {
-        chunk = chunk + format("{}{}{}{}{}{}{}", c0 as Char, c1 as Char, c2 as Char, c3 as Char, c4 as Char, c5 as Char, c6 as Char);
-    }
-    if (chunk.len() > 0) {
-        out = out + chunk;
-    }
-    return out;
+    let text = reqline::buffer_text(buf, read_len);
+    return ok(text);
 }
 
-/// 读取一条完整 HTTP 请求（零 String 路径）并返回报文文本。
+/// 读取一条完整 HTTP 请求（零 String 路径）并返回报文文本（兼容包装：临时分配请求缓冲）。
 pub fn read_request_text(stream: Int) -> Result<String, Error> {
     let cap: Int = READ_BUFFER_CAP;
     var buf = 0;
@@ -160,30 +213,12 @@ pub fn read_request_text(stream: Int) -> Result<String, Error> {
     if (buf == 0) {
         return err(Error::new("out of memory: failed to allocate request buffer"));
     }
-    var read_ok = true;
-    var read_len = 0;
-    var read_message = "";
-    match (tess_http::server_read_request_into(stream, IO_TIMEOUT_MS, buf, cap)) {
-        case ok(v) => {
-            read_len = v;
-        }
-        case err(e) => {
-            read_ok = false;
-            read_message = e.message;
-        }
-    }
-    var text = "";
-    if (read_ok) {
-        text = buffer_text(buf, read_len);
-    }
+    let result = read_request_into(stream, buf, cap);
     match (tess_http::buffer_free(buf)) {
         case ok(_) => {}
         case err(_) => {}
     }
-    if (!read_ok) {
-        return err(Error::new(read_message));
-    }
-    return ok(text);
+    return result;
 }
 
 fn write_and_close(stream: Int, response: api::HttpResponse) -> Unit {
@@ -200,18 +235,36 @@ fn write_and_close(stream: Int, response: api::HttpResponse) -> Unit {
     return;
 }
 
-fn handle_connection(stream: Int, cfg: api::ServerConfig) -> Unit {
-    match (read_request_text(stream)) {
-        case ok(request) => {
-            let outcome = api::handle_request_with_meta(request, cfg);
-            let status = outcome.response.status;
-            print(format("{} {} -> {}\n", outcome.method, outcome.path, status));
-            write_and_close(stream, outcome.response);
+fn handle_connection(stream: Int, cfg: api::ServerConfig, req_buf: Int, buf_cap: Int) -> Unit {
+    var read_ok = true;
+    var read_len = 0;
+    var read_message = "";
+    match (read_request_raw(stream, req_buf, buf_cap)) {
+        case ok(v) => {
+            read_len = v;
         }
         case err(e) => {
-            let response = api::error_response(400, "invalid_request".to_string(), e.message);
-            write_and_close(stream, response);
+            read_ok = false;
+            read_message = e.message;
         }
+    }
+    if (read_ok) {
+        let line = reqline::parse_native_request_line(req_buf, read_len);
+        let outcome = api::handle_request_from_buffer(line.method, line.path, req_buf, read_len, cfg);
+        let status = outcome.response.status;
+        print(format("{} {} -> {}\n", outcome.method, outcome.path, status));
+        write_and_close(stream, outcome.response);
+    } else {
+        let response = api::error_response(400, "invalid_request".to_string(), read_message);
+        write_and_close(stream, response);
+    }
+    return;
+}
+
+fn close_listener_quiet(listener: Int) -> Unit {
+    match (tess_http::server_close_listener(listener)) {
+        case ok(_) => {}
+        case err(_) => {}
     }
     return;
 }
@@ -229,11 +282,27 @@ pub fn serve(cfg: api::ServerConfig) -> Result<Unit, Error> {
     } else {
         print("write authentication: disabled (set TAILOR_TOKEN or --token to enable)\n");
     }
+    // 请求缓冲一次性分配并在整个服务生命周期内复用（读请求 + 请求行暂存）。
+    let cap: Int = READ_BUFFER_CAP;
+    var req_buf = 0;
+    match (tess_http::buffer_alloc(cap)) {
+        case ok(v) => {
+            req_buf = v;
+        }
+        case err(e) => {
+            close_listener_quiet(listener);
+            return err(e);
+        }
+    }
+    if (req_buf == 0) {
+        close_listener_quiet(listener);
+        return err(Error::new("out of memory: failed to allocate request buffer"));
+    }
     while (true) {
         let accept_result = tess_http::server_accept(listener, ACCEPT_TIMEOUT_MS);
         match (accept_result) {
             case ok(stream) => {
-                handle_connection(stream, cfg);
+                handle_connection(stream, cfg, req_buf, cap);
             }
             case err(e) => {
                 let message = e.message;
@@ -252,9 +321,10 @@ pub fn serve(cfg: api::ServerConfig) -> Result<Unit, Error> {
             }
         }
     }
-    match (tess_http::server_close_listener(listener)) {
+    match (tess_http::buffer_free(req_buf)) {
         case ok(_) => {}
         case err(_) => {}
     }
+    close_listener_quiet(listener);
     return ok(());
 }
