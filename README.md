@@ -32,7 +32,7 @@ Tess 语言工程，宿主平台 Windows x86-64（`tessc 0.6.20.0`，手册 v0.6
 ## 目录结构
 
 ```text
-VERSION                       版本号（0.1.0，与 tess.toml 一致）
+VERSION                       版本号（0.1.1，与 tess.toml 一致）
 tess.toml                     宿主清单：[package] / [build] plugin-mode = "static" / 4 个 [plugins.*] tlb
 build.ps1                     构建脚本：校验 libs/*.tlb 存在与目标平台匹配 → tessc build 产出 dist/tailor_server[.exe]
 README.md                     本文件
@@ -107,7 +107,7 @@ powershell -File deploy/docker/build.ps1
 
 ```sh
 # 把 deploy/docker/output/ 整个目录复制到 Linux 服务器后执行
-sh build.sh            # docker build -t tailor-server:0.1.0 -t tailor-server:latest .
+sh build.sh            # docker build -t tailor-server:0.1.1 -t tailor-server:latest .
 docker run -d --name tailor-server -p 8080:8080 -v tailor-data:/data tailor-server:latest
 # 可选：启用写操作鉴权
 docker run -d --name tailor-server -p 8080:8080 -v tailor-data:/data -e TAILOR_TOKEN=secret tailor-server:latest
@@ -117,7 +117,7 @@ docker run -d --name tailor-server -p 8080:8080 -v tailor-data:/data -e TAILOR_D
 
 - 脚本先复制 `src/*.tess` 到系统临时目录，用 `native_net_posix.tess` / `native_fs_posix.tess` 覆盖为 Linux 后端，写入无 `[plugins.*]` 的清单，再 `tessc build-runtime --target x86_64-unknown-linux-gnu` 生成 Linux 运行时归档并 `tessc build --target x86_64-unknown-linux-gnu -o tailor_server src/main_posix.tess`；暂存目录在 `finally` 中清理，任一步失败即终止。
 - 产物 `tailor_server` 为 Linux x86-64 ELF（动态链接 `libc.so.6`，约 0.9 MB）；`Dockerfile` 基于 `debian:bookworm-slim`，以非 root 用户 `tailor`（uid 1000）运行，默认 `--host 0.0.0.0 --port 8080` 并经 `ENV TAILOR_DATA_DIR=/data` 指定数据目录，声明 `VOLUME ["/data"]` 与 `EXPOSE 8080`。
-- `build.sh` 为 LF 换行的 POSIX sh 脚本，支持 `IMAGE_NAME` / `IMAGE_TAG` 环境变量覆盖镜像名与标签（默认 `tailor-server` / 清单版本 `0.1.0`）。使用宿主机目录绑定挂载 `/data` 时需保证该目录对容器内 uid 1000 可写。
+- `build.sh` 为 LF 换行的 POSIX sh 脚本，支持 `IMAGE_NAME` / `IMAGE_TAG` 环境变量覆盖镜像名与标签（默认 `tailor-server` / 清单版本 `0.1.1`）。使用宿主机目录绑定挂载 `/data` 时需保证该目录对容器内 uid 1000 可写。
 - 交叉编译依赖本机 `tessc`（含 `build-runtime --target x86_64-unknown-linux-gnu`）与 `tess-link`，无需 Linux 环境；首次在 Windows 上运行需能写出临时目录。
 
 ## 运行
@@ -169,7 +169,7 @@ $env:TAILOR_DATA_DIR = "output/demo-data"; $env:TAILOR_TOKEN = "secret"; dist\ta
 
 | 方法与路径 | 鉴权 | 说明 | 成功状态 |
 | --- | --- | --- | --- |
-| `GET /health` | 否 | `{"status":"ok","service":"tailor-server","version":"0.1.0","packages":N,"uptime_ms":M}` | 200 |
+| `GET /health` | 否 | `{"status":"ok","service":"tailor-server","version":"0.1.1","packages":N,"uptime_ms":M}` | 200 |
 | `GET /api/v1/packages?q=<关键词>` | 否 | 包列表：`{"total":N,"packages":[{"name","description","latest","version_count"}]}`；`q` 对包名/描述做忽略大小写子串匹配 | 200 |
 | `GET /api/v1/packages/{name}` | 否 | 包详情：`{"name","description","latest","version_count","versions":[VersionMeta...]}`，版本按 SemVer 降序 | 200 |
 | `GET /api/v1/packages/{name}/versions/{version}` | 否 | 版本元数据；`version` 可为 `latest` | 200 |

@@ -14,7 +14,7 @@ import "native_net.tess" as native_net;
 import "native_fs.tess" as native_fs;
 import "server_posix.tess" as server;
 
-const TAILOR_VERSION: String = "0.1.0";
+const TAILOR_VERSION: String = "0.1.1";
 const DEFAULT_HOST: String = "127.0.0.1";
 const DEFAULT_PORT: Int = 8080;
 const DEFAULT_DATA_DIR: String = "data";

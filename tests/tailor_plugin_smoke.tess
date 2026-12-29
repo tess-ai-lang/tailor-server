@@ -304,7 +304,7 @@ fn run_smoke() -> Result<Unit, Error> {
     check(status_of(health) == 200, "health status");
     check(body_field(health, "/status") == "ok", "health status field");
     check(body_field(health, "/service") == "tailor-server", "health service field");
-    check(body_field(health, "/version") == "0.1.0", "health version field");
+    check(body_field(health, "/version") == "0.1.1", "health version field");
     check(body_int(health, "/packages") == 0, "health package count");
 
     // 2. 准备 .tlb 并发布 0.1.0

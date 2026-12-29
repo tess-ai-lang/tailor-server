@@ -1361,7 +1361,7 @@ fn handle_health(ctx: Int) -> Int {
     let count = count_packages(ctx);
     let body = ctx + CTX_BODY_OUT;
     buf::state_reset(body);
-    buf::state_put_lit(body, "{\"status\":\"ok\",\"service\":\"tailor-server\",\"version\":\"0.1.0\",\"packages\":");
+    buf::state_put_lit(body, "{\"status\":\"ok\",\"service\":\"tailor-server\",\"version\":\"0.1.1\",\"packages\":");
     buf::state_put_int(body, count);
     buf::state_put_lit(body, ",\"uptime_ms\":");
     buf::state_put_int(body, elapsed);

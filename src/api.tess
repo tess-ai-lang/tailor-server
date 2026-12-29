@@ -15,7 +15,7 @@ import "tlbcheck.tess" as tlbcheck;
 import "uploads.tess" as uploads;
 
 pub const SERVICE_NAME: String = "tailor-server";
-pub const SERVICE_VERSION: String = "0.1.0";
+pub const SERVICE_VERSION: String = "0.1.1";
 pub const MAX_TLB_BYTES: Int = 16777216;
 pub const MAX_DESCRIPTION_LEN: Int = 2000;
 

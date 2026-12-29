@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 `tailor-server` — centralized management server for `.tlb` (Tess Library) packages. It is a Tess-language host application (`tess.toml` without `[lib]`; built with `plugin-mode = "static"`), serving the `.tlb` package registry HTTP API on top of the sibling Tess plugin libraries (`tess.http`, `tess.json`, `tess.thread`, `tess.zip`) supplied as prebuilt `.tlb` files under `libs/`.
 
-**Current state: v0.1.0 implemented** — REST-style `/api/v1` registry with chunked upload, list/search, package/version metadata, raw + Base64 download, version delete, optional Bearer token for writes.
+**Current state: v0.1.1 implemented** — REST-style `/api/v1` registry with chunked upload, list/search, package/version metadata, raw + Base64 download, version delete, optional Bearer token for writes.
 
 - `doc/Tess开发手册-v0.6.7.md` — Tess language and `tessc` toolchain manual (v0.6.7 manual; installed toolchain is `tessc 0.6.20.0`).
 - `doc/Tess项目规范.md` — authoritative Tess project specification (layout, layering, naming, `tess.toml`, `build.ps1`, tests, examples, validation loop, language pitfalls, Git rules). Written for L2 plugin library repos and examples; this repo applies its general Tess conventions (the root manifest declares only `[package]`/`[build]`/`[plugins.*]`, no `[lib]`).

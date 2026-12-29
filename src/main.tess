@@ -13,7 +13,7 @@ import "api.tess" as api;
 import "server.tess" as server;
 import "store.tess" as store;
 
-const TAILOR_VERSION: String = "0.1.0";
+const TAILOR_VERSION: String = "0.1.1";
 const DEFAULT_HOST: String = "127.0.0.1";
 const DEFAULT_PORT: Int = 8080;
 const DEFAULT_DATA_DIR: String = "data";
